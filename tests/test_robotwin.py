@@ -5,6 +5,7 @@
 
 from argparse import Namespace
 import asyncio
+import json
 
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ from examples.robotwin.robotwin_eval_client import (
     run_episode,
     validate_actions,
 )
+from scripts.summarize_robotwin_eval import summarize_run
 from vlm_orchestrator.protocols.openpi_ws import OpenpiWsSession
 from vlm_orchestrator.proxy import OrchestratorProxy, ProxyConfig
 from vlm_orchestrator.utils import codec
@@ -186,7 +188,10 @@ def test_policy_episode_replans_and_stops_at_success(robotwin_obs, episode_args)
 
     def infer(wire):
         requests.append(wire)
-        return {"actions": targets[wire["__step"]:]}
+        return {
+            "actions": targets[wire["__step"]:],
+            "server_timing": {"infer_ms": 12.5 if wire["__step"] == 0 else "invalid"},
+        }
 
     result = run_episode(env, args=episode_args, config={}, seed=13, episode_id="trial-13", infer=infer)
 
@@ -198,6 +203,8 @@ def test_policy_episode_replans_and_stops_at_success(robotwin_obs, episode_args)
     assert env.instruction == episode_args.instruction
     assert result["steps"] == 3
     assert result["success"] is True
+    assert result["inferences"][0]["vla_server_infer_latency_s"] == 0.0125
+    assert "vla_server_infer_latency_s" not in result["inferences"][1]
     assert env.closed
 
 
@@ -227,6 +234,88 @@ def test_episode_closes_on_invalid_action_without_stepping(robotwin_obs, episode
 
     assert env.targets == []
     assert env.closed
+
+
+def test_continued_episode_records_first_observable_inference_error(robotwin_obs, episode_args):
+    env = FakeRoboTwinTask(robotwin_obs)
+
+    def infer(wire):
+        if wire["__step"] == 2:
+            raise RuntimeError("mock policy disconnected")
+        return {
+            "actions": np.zeros((2, 14)),
+            "orchestrator_instruction": "Pick up the hammer",
+            "orchestrator_subgoal_idx": 0,
+        }
+
+    result = run_episode(
+        env, args=episode_args, config={}, seed=100003, episode_id="trial-2", infer=infer,
+        continue_on_error=True, episode_index=1,
+    )
+
+    assert env.setup["now_ep_num"] == 1
+    assert result["steps"] == 2
+    assert result["step_budget"] == 5
+    assert result["termination"] == "error"
+    assert result["error"] == {
+        "phase": "policy_inference", "step": 2, "type": "RuntimeError",
+        "message": "mock policy disconnected",
+    }
+    assert [row["step"] for row in result["inferences"]] == [0, 2]
+    assert result["inferences"][0]["instruction"] == "Pick up the hammer"
+    assert env.closed
+
+
+def test_budget_exhaustion_records_effective_step_limit(robotwin_obs, episode_args):
+    env = FakeRoboTwinTask(robotwin_obs)
+
+    def infer(_wire):
+        return {"actions": np.zeros((2, 14))}
+
+    result = run_episode(
+        env, args=episode_args, config={}, seed=12, episode_id="budget", infer=infer,
+    )
+
+    assert result["termination"] == "step_budget_exhausted"
+    assert result["steps"] == result["step_budget"] == 5
+    assert result["success"] is False
+    assert "error" not in result
+
+
+def test_summary_joins_usage_before_policy_response_and_preserves_unknown_cost(tmp_path):
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    (eval_dir / "summary.json").write_text(json.dumps({
+        "task": "beat_block_hammer", "task_config": "demo_clean", "num_episodes_requested": 2,
+        "episodes": [
+            {"episode_id": "hammer_1", "seed": 1, "steps": 5, "success": True,
+             "termination": "task_success", "inferences": [{"vla_server_infer_latency_s": 0.33}]},
+            {"episode_id": "hammer_2", "seed": 2, "steps": 0, "success": False,
+             "termination": "error", "error": {"phase": "policy_inference"}},
+        ],
+    }), encoding="utf-8")
+    for index, usage in enumerate((112, None), start=1):
+        proxy_dir = tmp_path / "proxy" / "beat_block_hammer" / f"episode_{index}"
+        proxy_dir.mkdir(parents=True)
+        (proxy_dir / "metadata.json").write_text(
+            json.dumps({"client_episode_id": f"hammer_{index}"}), encoding="utf-8"
+        )
+        (proxy_dir / "vlm_api_calls.jsonl").write_text(json.dumps({
+            "model": "qwen-test", "status": "ok" if usage is not None else "error",
+            "total_tokens": usage, "latency_s": 0.35,
+        }) + "\n", encoding="utf-8")
+
+    report = summarize_run(tmp_path)
+
+    assert report["episodes_scored"] == 1
+    assert report["episodes_with_errors"] == 1
+    assert report["completion_rate"] == 1
+    assert report["completion_rate_requested"] == 0.5
+    assert report["vla_server_infer"]["p95_s"] == 0.33
+    assert report["vlm_calls_without_episode_result"] == 0
+    assert report["vlm_usage"]["total_tokens_reported"] == 112
+    assert report["vlm_usage"]["calls_without_reported_usage"] == 1
+    assert report["episodes"][1]["vlm_usage"]["total_tokens_reported"] is None
 
 
 def test_aloha_policy_roundtrip_through_websocket_proxy(robotwin_obs, episode_args):

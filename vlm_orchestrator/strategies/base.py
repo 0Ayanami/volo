@@ -137,6 +137,7 @@ class SessionState:
 
     # --- Current episode log directory (set by proxy on each episode rotate) ---
     episode_log_dir: str | None = None
+    client_episode_id: str | None = None
 
     # --- Stable per-task slug for episode-dir naming. Set from
     # ``wire_obs["__task_slug"]`` when the eval client provides one

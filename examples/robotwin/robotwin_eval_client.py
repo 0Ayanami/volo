@@ -13,10 +13,13 @@ from datetime import datetime
 import importlib
 import json
 import logging
+import math
+from numbers import Real
 import os
 from pathlib import Path
 import re
 import sys
+import time
 
 import numpy as np
 
@@ -147,26 +150,100 @@ def _connect_policy(host: str, port: int):
         yield infer
 
 
+def _episode_report(episode_id: str, seed: int) -> dict:
+    return {
+        "episode_id": episode_id,
+        "seed": seed,
+        "steps": 0,
+        "step_budget": None,
+        "success": False,
+        "action_dim": None,
+        "inferences": [],
+    }
+
+
+def _record_error(episode: dict, phase: str, exc: Exception) -> None:
+    LOGGER.exception("RoboTwin episode %s failed during %s", episode["episode_id"], phase)
+    episode.setdefault("error", {
+        "phase": phase,
+        "step": episode["steps"],
+        "type": type(exc).__name__,
+        "message": str(exc),
+    })
+    if not episode["success"]:
+        episode["termination"] = "error"
+
+
+def _record_diagnostics_error(result: dict, phase: str, exc: Exception) -> None:
+    LOGGER.exception("Task diagnostics failed during %s for %s", phase, result["episode_id"])
+    result.setdefault("task_diagnostics_error", {
+        "phase": phase, "step": result["steps"], "message": str(exc),
+    })
+
+
+def _observe_task_state(diagnostic, env, result: dict) -> None:
+    if diagnostic is None or "task_diagnostics_error" in result:
+        return
+    try:
+        diagnostic.observe(env, result["steps"])
+    except Exception as exc:
+        _record_diagnostics_error(result, "observation", exc)
+
+
+def _save_observation_evidence(output_dir: Path, episode_id: str, first, last) -> dict:
+    from PIL import Image
+
+    evidence = {}
+    for label, (step, image) in (("first", first), ("last", last)):
+        if label == "last" and step == first[0]:
+            evidence[label] = evidence["first"]
+            break
+        path = output_dir / f"{episode_id}_{label}_policy_observation.png"
+        Image.fromarray(image).save(path)
+        evidence[label] = {"step": step, "path": path.name}
+    return evidence
+
+
 def run_episode(
-    env, *, args, config: dict, seed: int, episode_id: str, infer: Callable | None
+    env, *, args, config: dict, seed: int, episode_id: str, infer: Callable | None,
+    continue_on_error: bool = False, episode_index: int | None = None,
 ) -> dict:
     """Run one episode, or render the initial cameras and apply one hold action."""
     setup = deepcopy(config)
     setup["save_path"] = str(args.output_dir)
-    episode_index = seed - args.seed
+    if episode_index is None:
+        episode_index = seed - args.seed
     instruction = args.instruction or args.task.replace("_", " ")
+    result = _episode_report(episode_id, seed)
+    record_state = getattr(args, "record_task_state", False)
+    diagnostic = first_image = last_image = None
+    if record_state:
+        try:
+            from .diagnostics import make_task_diagnostics
+
+            diagnostic = make_task_diagnostics(args.task)
+        except Exception as exc:
+            _record_diagnostics_error(result, "initialization", exc)
+    phase = "simulator_setup"
     try:
         env.setup_demo(now_ep_num=episode_index, seed=seed, is_test=True, **setup)
         env.set_instruction(instruction)
+        _observe_task_state(diagnostic, env, result)
         horizon = min(env.step_lim, args.max_steps or env.step_lim)
-        step = 0
-        state = None
-        while step < horizon and not env.eval_success:
+        result["step_budget"] = horizon
+        while result["steps"] < horizon and not env.eval_success:
+            phase = "observation"
+            step = result["steps"]
             wire = build_wire_observation(
                 env.get_obs(), instruction=instruction, task_name=args.task,
                 episode_id=episode_id, step=step,
             )
             state = wire["observation/state"]
+            result["action_dim"] = state.size
+            if record_state:
+                last_image = (step, wire["observation/image"].copy())
+                if first_image is None:
+                    first_image = last_image
             if infer is None:
                 from PIL import Image
 
@@ -174,35 +251,80 @@ def run_episode(
                     Image.fromarray(wire[key]).save(args.output_dir / f"{episode_id}_{camera}.png")
                 actions = state[None, :]
             else:
-                actions = infer(wire)["actions"]
+                phase = "policy_inference"
+                inference = {"step": step}
+                started = time.perf_counter()
+                try:
+                    response = infer(wire)
+                finally:
+                    inference["latency_s"] = round(time.perf_counter() - started, 6)
+                    result["inferences"].append(inference)
+                phase = "action_decode"
+                inference.update(
+                    instruction=response.get("orchestrator_instruction"),
+                    subgoal_index=response.get("orchestrator_subgoal_idx"),
+                    subgoals=response.get("orchestrator_subgoals"),
+                    failure=response.get("orchestrator_failure"),
+                )
+                timing = response.get("server_timing")
+                infer_ms = timing.get("infer_ms") if isinstance(timing, dict) else None
+                if (isinstance(infer_ms, Real) and not isinstance(infer_ms, bool)
+                        and math.isfinite(infer_ms) and infer_ms >= 0):
+                    inference["vla_server_infer_latency_s"] = round(float(infer_ms) / 1000, 6)
+                log_dir = response.get("orchestrator_episode_log_dir")
+                if log_dir:
+                    result["proxy_episode_log_dir"] = log_dir
+                actions = response["actions"]
+            phase = "action_decode"
             chunk = validate_actions(actions, state.size)
+            phase = "simulator_action"
             for target in chunk[:min(args.replan_steps, horizon - step)]:
                 env.take_action(target, action_type="qpos")
-                step += 1
+                result["steps"] += 1
+                _observe_task_state(diagnostic, env, result)
                 if env.eval_success:
                     break
             if infer is None:
                 break
-        result = {
-            "episode_id": episode_id,
-            "seed": seed,
-            "steps": step,
-            "success": bool(env.eval_success),
-            "action_dim": None if state is None else state.size,
-        }
-    except BaseException:
+
+        result["success"] = bool(env.eval_success)
+        if result["success"]:
+            result["termination"] = "task_success"
+        elif infer is None:
+            result["termination"] = "smoke_hold_complete"
+        elif horizon < env.step_lim:
+            result["termination"] = "step_budget_exhausted"
+        else:
+            result["termination"] = "task_horizon_exhausted"
+    except BaseException as exc:
         try:
             env.close_env()
         except Exception:
             LOGGER.exception("RoboTwin cleanup failed after an episode error")
-        raise
+        if not continue_on_error or not isinstance(exc, Exception):
+            raise
+        _record_error(result, phase, exc)
     else:
         clear_cache_freq = config.get("clear_cache_freq", 0)
-        if clear_cache_freq and (episode_index + 1) % clear_cache_freq == 0:
-            env.close_env(clear_cache=True)
-        else:
-            env.close_env()
-        return result
+        try:
+            if clear_cache_freq and (episode_index + 1) % clear_cache_freq == 0:
+                env.close_env(clear_cache=True)
+            else:
+                env.close_env()
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            _record_error(result, "simulator_cleanup", exc)
+    try:
+        if diagnostic is not None:
+            result["task_diagnostics"] = diagnostic.summary()
+        if first_image is not None:
+            result["policy_observations"] = _save_observation_evidence(
+                args.output_dir, episode_id, first_image, last_image
+            )
+    except Exception as exc:
+        _record_diagnostics_error(result, "summary", exc)
+    return result
 
 
 def _positive_int(value: str) -> int:
@@ -221,12 +343,18 @@ def main() -> None:
     parser.add_argument("--instruction", help="Natural-language policy instruction")
     parser.add_argument("--seed", type=int, default=0, help="First simulator seed")
     parser.add_argument("--num-episodes", type=_positive_int, default=1)
+    parser.add_argument("--seeds", type=int, nargs="+",
+                        help="Explicit simulator seeds in rollout order, overriding --seed and --num-episodes")
     parser.add_argument("--max-steps", type=_positive_int, help="Cap RoboTwin's task horizon")
     parser.add_argument("--replan-steps", type=_positive_int, default=5)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=_positive_int, default=8019)
     parser.add_argument("--output-dir", type=Path,
                         default=Path("results/robotwin") / datetime.now().strftime("eval-%Y%m%d-%H%M%S-%f"))
+    parser.add_argument("--continue-on-error", action="store_true",
+                        help="Record episode exceptions and attempt the remaining seeds")
+    parser.add_argument("--record-task-state", action="store_true",
+                        help="Record available task diagnostics and first and last policy views")
     parser.add_argument("--smoke", action="store_true",
                         help="Render an observation and take one hold action without a policy")
     args = parser.parse_args()
@@ -234,7 +362,13 @@ def main() -> None:
         parser.error("set --robotwin-root or ROBOTWIN_ROOT")
     if not args.smoke and not (args.instruction or "").strip():
         parser.error("--instruction is required for policy evaluation")
-    if not 0 <= args.seed <= 2**32 - args.num_episodes:
+    if args.seeds is None:
+        valid_seeds = 0 <= args.seed <= 2**32 - args.num_episodes
+        seeds = range(args.seed, args.seed + args.num_episodes)
+    else:
+        valid_seeds = all(0 <= seed < 2**32 for seed in args.seeds)
+        seeds = args.seeds
+    if not valid_seeds:
         parser.error("the requested episode seeds must be in the range [0, 2**32)")
 
     logging.basicConfig(level=logging.INFO)
@@ -248,6 +382,13 @@ def main() -> None:
         "robotwin_root": str(root),
         "instruction": args.instruction,
         "smoke": args.smoke,
+        "first_seed": seeds[0],
+        "seeds": args.seeds,
+        "num_episodes_requested": len(seeds),
+        "max_steps": args.max_steps,
+        "replan_steps": args.replan_steps,
+        "step_unit": "qpos_action",
+        "record_task_state": args.record_task_state,
         "episodes": [],
     }
 
@@ -258,17 +399,40 @@ def main() -> None:
     try:
         task_module = importlib.import_module(f"envs.{args.task}")
         task_class = getattr(task_module, args.task)
-        for seed in range(args.seed, args.seed + args.num_episodes):
+        seen_seeds = set()
+        for episode_index, seed in enumerate(seeds):
+            episode_id = f"{args.task}_{seed}"
+            if seed in seen_seeds:
+                episode_id = f"{episode_id}_{episode_index}"
+            seen_seeds.add(seed)
+            result = _episode_report(episode_id, seed)
             policy = nullcontext() if args.smoke else _connect_policy(args.host, args.port)
-            with policy as infer:
-                result = run_episode(
-                    task_class(), args=args, config=config, seed=seed,
-                    episode_id=f"{args.task}_{seed}", infer=infer,
-                )
+            phase = "policy_connect"
+            started = time.perf_counter()
+            try:
+                with policy as infer:
+                    phase = "simulator_create"
+                    env = task_class()
+                    phase = "episode"
+                    result = run_episode(
+                        env, args=args, config=config, seed=seed, episode_id=episode_id,
+                        infer=infer, continue_on_error=args.continue_on_error, episode_index=episode_index,
+                    )
+                    phase = "policy_disconnect"
+            except Exception as exc:
+                if not args.continue_on_error:
+                    raise
+                _record_error(result, phase, exc)
+            result["elapsed_s"] = round(time.perf_counter() - started, 6)
             report["episodes"].append(result)
-            summary_path = args.output_dir / "summary.json"
-            summary_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            LOGGER.info("Episode result %s", result)
+            temporary_summary = args.output_dir / "summary.json.tmp"
+            temporary_summary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            temporary_summary.replace(args.output_dir / "summary.json")
+            LOGGER.info(
+                "Episode %s %s after %d/%s actions in %.2fs",
+                episode_id, result["termination"], result["steps"],
+                result["step_budget"], result["elapsed_s"],
+            )
     finally:
         os.chdir(original_directory)
         sys.path.remove(str(root))

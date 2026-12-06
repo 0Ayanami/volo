@@ -37,7 +37,7 @@ from vlm_orchestrator.failure_handlers.gt_detector import (
     GTFailureResult,
     GTFailureType,
 )
-from vlm_orchestrator.vlm import encode_image_b64, parse_json
+from vlm_orchestrator.vlm import encode_image_b64, parse_json, record_vlm_calls
 from vlm_orchestrator.vlm.config import resolve_vlm_settings
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
@@ -774,12 +774,20 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         if prompt is None:
             return obs, state
 
-        if self._is_new_episode(obs, state):
-            obs, state = self._on_new_episode(obs, state, prompt)
-        else:
-            obs, state = self._on_step(obs, state)
+        is_new_episode = self._is_new_episode(obs, state)
+        with record_vlm_calls(
+            state.episode_log_dir,
+            episode_id=state.episode_id,
+            client_episode_id=state.client_episode_id,
+            infer_step=state.infer_count,
+            episode_step=state.episode_step,
+        ):
+            if is_new_episode:
+                obs, state = self._on_new_episode(obs, state, prompt)
+            else:
+                obs, state = self._on_step(obs, state)
 
-        return self._post_process(obs, state)
+            return self._post_process(obs, state)
 
     def _on_new_episode(
         self, obs: dict, state: SessionState, prompt: str,

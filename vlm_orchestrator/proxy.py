@@ -546,6 +546,9 @@ class OrchestratorProxy:
                     # Sync episode_id to state so strategies and log
                     # entries use the correct (proxy-authoritative) value.
                     state.episode_id = next_ep_id
+                    state.client_episode_id = (
+                        str(episode_marker) if episode_marker is not None else None
+                    )
 
                     # Track per-task (per-instruction) episode index
                     # so robolab symlinks use the correct 0-based
@@ -1165,6 +1168,7 @@ class OrchestratorProxy:
         ep_start = time.time()
         metadata = {
             "episode_id": episode_id,
+            "client_episode_id": getattr(state, "client_episode_id", None),
             "original_instruction": instruction,
             "start_timestamp": ep_start,
         }

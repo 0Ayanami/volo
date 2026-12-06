@@ -14,7 +14,11 @@ import io
 import json
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -22,6 +26,63 @@ from PIL import Image
 from vlm_orchestrator.vlm.config import resolve_vlm_settings
 
 logger = logging.getLogger(__name__)
+
+_VLM_CALL_LOG: ContextVar[tuple[Path, dict] | None] = ContextVar(
+    "vlm_call_log", default=None,
+)
+
+
+@contextmanager
+def record_vlm_calls(
+    episode_log_dir: str | None,
+    *,
+    episode_id: int,
+    client_episode_id: str | None,
+    infer_step: int,
+    episode_step: int,
+):
+    """Associate SDK calls during one strategy invocation with its episode."""
+    destination = None
+    if episode_log_dir:
+        destination = (
+            Path(episode_log_dir) / "vlm_api_calls.jsonl",
+            {
+                "episode_id": episode_id,
+                "client_episode_id": client_episode_id,
+                "infer_step": infer_step,
+                "episode_step": episode_step,
+            },
+        )
+    token = _VLM_CALL_LOG.set(destination)
+    try:
+        yield
+    finally:
+        _VLM_CALL_LOG.reset(token)
+
+
+def _write_vlm_call(destination, model, latency_s, *, response=None, error=None):
+    path, episode = destination
+    usage = getattr(response, "usage", None)
+    choices = getattr(response, "choices", None)
+    entry = {
+        **episode,
+        "timestamp": time.time(),
+        "model": model,
+        "response_model": getattr(response, "model", None),
+        "status": "ok" if error is None else "error",
+        "latency_s": latency_s,
+        "input_tokens": getattr(usage, "prompt_tokens", None),
+        "output_tokens": getattr(usage, "completion_tokens", None),
+        "total_tokens": getattr(usage, "total_tokens", None),
+        "finish_reason": getattr(choices[0], "finish_reason", None) if choices else None,
+        "error_type": type(error).__name__ if error is not None else None,
+        "status_code": getattr(error, "status_code", None),
+    }
+    try:
+        with path.open("a", encoding="utf-8") as log_file:
+            log_file.write(json.dumps(entry) + "\n")
+    except (OSError, TypeError, ValueError):
+        logger.warning("Failed to record VLM API metrics", exc_info=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -79,7 +140,18 @@ def chat_create(client, *, model: str, messages, temperature: float = 0.0,
         kwargs["temperature"] = temperature
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
-    return client.chat.completions.create(**kwargs)
+    destination = _VLM_CALL_LOG.get()
+    if destination is None:
+        return client.chat.completions.create(**kwargs)
+
+    started = time.perf_counter()
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except Exception as error:
+        _write_vlm_call(destination, model, time.perf_counter() - started, error=error)
+        raise
+    _write_vlm_call(destination, model, time.perf_counter() - started, response=response)
+    return response
 
 
 def encode_image_b64(image: np.ndarray) -> str:

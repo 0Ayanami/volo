@@ -3,12 +3,15 @@
 
 """Offline tests for DashScope and generic VLM configuration."""
 
+import json
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
-from vlm_orchestrator.strategies.base import StrategyContext
+from vlm_orchestrator.strategies.base import SessionState, StrategyContext
 from vlm_orchestrator.strategies.subgoal import SubgoalConfig, SubgoalStrategy
 from vlm_orchestrator.vlm import OpenAIVLM, PassthroughVLM
 from vlm_orchestrator.vlm.config import resolve_vlm_settings
@@ -77,3 +80,57 @@ def test_explicit_endpoint_uses_matching_credentials(dashscope_env, monkeypatch)
     assert settings.base_url == "https://other.example/v1"
     assert settings.api_key == "generic-key"
     assert resolve_vlm_settings(api_key="explicit-key").api_key == "explicit-key"
+
+
+@pytest.mark.parametrize("api_error", [False, True])
+def test_subgoal_episode_records_provider_usage_and_errors(dashscope_env, tmp_path, api_error):
+    class MockRateLimitError(RuntimeError):
+        status_code = 429
+
+    ctx = StrategyContext(vlm=PassthroughVLM())
+    strategy = SubgoalStrategy(ctx, SubgoalConfig())
+    state = SessionState(
+        episode_id=7,
+        client_episode_id="beat_block_hammer_19",
+        episode_log_dir=str(tmp_path),
+    )
+    obs = {
+        ctx.prompt_key: "Fixture user prompt",
+        ctx.image_key: np.zeros((16, 16, 3), dtype=np.uint8),
+    }
+
+    with patch("openai.OpenAI") as client:
+        create = client.return_value.chat.completions.create
+        create.return_value = SimpleNamespace(
+            model="qwen3-vl-plus-test",
+            usage=SimpleNamespace(prompt_tokens=84, completion_tokens=9, total_tokens=93),
+            choices=[SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content='{"subgoals": ["fixture subgoal"]}'),
+            )],
+        )
+        if api_error:
+            create.side_effect = MockRateLimitError("fixture error detail")
+        strategy.process(obs, state)
+
+    log = (tmp_path / "vlm_api_calls.jsonl").read_text(encoding="utf-8")
+    row, = [json.loads(line) for line in log.splitlines()]
+    assert row["episode_id"] == 7
+    assert row["client_episode_id"] == "beat_block_hammer_19"
+    assert row["infer_step"] == row["episode_step"] == 0
+    assert row["model"] == "qwen3-vl-plus"
+    assert row["latency_s"] >= 0
+    assert "Fixture user prompt" not in log
+    assert "fixture subgoal" not in log
+    assert "fixture error detail" not in log
+
+    if api_error:
+        assert row["status"] == "error"
+        assert row["error_type"] == "MockRateLimitError"
+        assert row["status_code"] == 429
+        assert row["input_tokens"] is row["output_tokens"] is row["total_tokens"] is None
+    else:
+        assert row["status"] == "ok"
+        assert row["response_model"] == "qwen3-vl-plus-test"
+        assert row["finish_reason"] == "stop"
+        assert (row["input_tokens"], row["output_tokens"], row["total_tokens"]) == (84, 9, 93)
