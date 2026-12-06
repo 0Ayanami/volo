@@ -155,10 +155,10 @@ Archived exploration modes (retained but no longer recommended):
 3. The predicted instruction replaces the current VLA prompt and the action chunk is flushed so the policy re-infers with the new instruction.
 4. The current scene image is added to a rolling history (capped at `--next-goal-max-history` images).
 
-**VLM backend support:** Works with any OpenAI-compatible API. Set the endpoint and
-model via `--vlm-base-url` / `--vlm-model` (defaults are the placeholders
-`https://YOUR_VLM_ENDPOINT/v1` and `YOUR_VLM_MODEL`). Any vision-capable,
-OpenAI-compatible model can be used.
+**VLM backend support.** The orchestrator accepts vision-capable OpenAI-compatible
+APIs. With `DASHSCOPE_URL` and `DASHSCOPE_API_KEY` in the project `.env`, it
+uses Qwen `qwen3-vl-plus` by default. To select another model or endpoint,
+use `--vlm-model` or `--vlm-base-url`.
 
 > **API URL note:** The base URL must point at an OpenAI-compatible `/v1`
 > endpoint. Pointing at the wrong path typically causes a 404 error.
@@ -448,16 +448,16 @@ conda activate vlm-orch
 pip install -e .
 ```
 
-Set API key (required for VLM calls in non-passthrough modes):
-```bash
-export VLM_API_KEY="..."   # API key for your OpenAI-compatible VLM endpoint
-```
+For Qwen, set `DASHSCOPE_URL` to your DashScope OpenAI-compatible endpoint
+and store `DASHSCOPE_API_KEY` in the project's `.env`. The orchestrator reads
+the file when it configures its VLM client. It accepts the DashScope base URL
+ending in `/compatible-mode/v1` or the full URL ending in `/chat/completions`.
+Use `VLM_MODEL` or `--vlm-model` to override `qwen3-vl-plus`.
 
-The orchestrator talks to an OpenAI-compatible endpoint. Configure it with
-`--vlm-base-url` (default placeholder `https://YOUR_VLM_ENDPOINT/v1`) and
-`--vlm-model` (default placeholder `YOUR_VLM_MODEL`), and provide the key via
-`--vlm-api-key` or the `VLM_API_KEY` env var. The `OPENAI_API_KEY` env var is
-checked as a fallback if `VLM_API_KEY` is not set.
+For a custom endpoint, set `VLM_BASE_URL`, `VLM_MODEL`, and `VLM_API_KEY` in
+the shell or `.env`. Shell variables take precedence over matching file entries.
+CLI flags `--vlm-base-url`, `--vlm-model`, and `--vlm-api-key` override the
+corresponding settings. `OPENAI_API_KEY` is the fallback key.
 
 ## Output Structure
 

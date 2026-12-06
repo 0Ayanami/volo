@@ -15,6 +15,9 @@ build
 .venv
 venv
 
+# Local credentials
+.env
+
 # Results / logs (large, not needed in image)
 results/
 *.log

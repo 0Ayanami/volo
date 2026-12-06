@@ -77,13 +77,14 @@ def main():
     )
     parser.add_argument(
         "--env",
-        choices=["robolab", "libero"],
+        choices=["robolab", "libero", "robotwin"],
         default="robolab",
         help="Simulation environment preset. Sets default image keys and "
              "timing parameters. 'robolab' (default): IsaacLab/PhysX, "
              "exterior_image_1_left + wrist_image_left, 8-step chunks. "
              "'libero': MuJoCo/robosuite, observation/image + "
-             "observation/wrist_image, 5-step replan chunks.",
+             "observation/wrist_image, 5-step replan chunks. "
+             "'robotwin': RoboTwin 2.0 head camera and both wrist cameras.",
     )
     parser.add_argument(
         "--mode",
@@ -106,8 +107,7 @@ def main():
     )
     parser.add_argument(
         "--vlm-model",
-        default="YOUR_VLM_MODEL",
-        help="VLM model to use (default: YOUR_VLM_MODEL)",
+        help="VLM model (VLM_MODEL or qwen3-vl-plus for DashScope)",
     )
     parser.add_argument(
         "--vlm-temperature",
@@ -117,14 +117,12 @@ def main():
     )
     parser.add_argument(
         "--vlm-base-url",
-        default="https://YOUR_VLM_ENDPOINT/v1",
-        help="Base URL for VLM API (default: https://YOUR_VLM_ENDPOINT/v1)",
+        help="VLM API base URL (VLM_BASE_URL or DASHSCOPE_URL)",
     )
     parser.add_argument(
         "--vlm-api-key",
         default=None,
-        help="API key for VLM (default: VLM_API_KEY env var, "
-             "falls back to OPENAI_API_KEY)",
+        help="VLM API key (VLM_API_KEY, DASHSCOPE_API_KEY or OPENAI_API_KEY)",
     )
     parser.add_argument(
         "--vlm-strategy",
@@ -612,6 +610,18 @@ def main():
 
     args = parser.parse_args()
 
+    if args.mode != "passthrough":
+        from vlm_orchestrator.vlm.config import DEFAULT_VLM_BASE_URL, resolve_vlm_settings
+
+        settings = resolve_vlm_settings(
+            model=args.vlm_model,
+            base_url=args.vlm_base_url,
+            api_key=args.vlm_api_key,
+            fallback_base_url=DEFAULT_VLM_BASE_URL,
+        )
+        args.vlm_model = settings.model
+        args.vlm_base_url = settings.base_url
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
@@ -754,6 +764,10 @@ def main():
         elif args.failure_monitor in _SIGNAL_MONITORS:
             args.recovery_mode = "template"
         # else: None (no failure monitor → no recovery)
+
+    if args.env == "robotwin":
+        if args.mode == "tool_chain" or args.recovery_mode not in (None, "replan"):
+            parser.error("--env robotwin supports policy actions and VLM replan recovery")
 
     # recovery-mode without failure-monitor makes no sense
     if args.recovery_mode is not None and args.failure_monitor is None:
@@ -937,8 +951,10 @@ def _build_strategy(args):
     from vlm_orchestrator.strategies.base import StrategyContext
 
     # Extra image keys depend on the simulation environment.
-    if getattr(args, "env", "robolab") == "libero":
+    if args.env == "libero":
         extra_image_keys = ["observation/wrist_image"]
+    elif args.env == "robotwin":
+        extra_image_keys = ["observation/wrist_image_left", "observation/wrist_image_right"]
     else:
         extra_image_keys = ["observation/wrist_image_left"]
 
@@ -1176,21 +1192,8 @@ def _build_strategy(args):
 
 
 def _apply_env_preset(args):
-    """Apply simulation-environment presets for image keys and timing.
-
-    When ``--env libero`` is selected, override default values that were
-    designed for robolab (IsaacLab/PhysX) with LIBERO-appropriate ones.
-    Only overrides values the user has NOT explicitly set (i.e. still at
-    their parser defaults).
-
-    LIBERO differences vs robolab:
-      - Image key: ``observation/image`` (not ``exterior_image_1_left``)
-      - Wrist key: ``observation/wrist_image`` (not ``wrist_image_left``)
-      - Controller: OSC_POSE → 5-step replan (not 8-step joint-pos chunks)
-      - Timing: faster control loop → slightly tighter check/timeout windows
-      - robolab output symlinking: not applicable for LIBERO
-    """
-    if args.env != "libero":
+    """Apply camera, timing, and logging defaults for the simulator."""
+    if args.env not in ("libero", "robotwin"):
         return
 
     log = logging.getLogger(__name__)
@@ -1198,13 +1201,13 @@ def _apply_env_preset(args):
     # ── Image keys ──
     if args.image_key == "observation/exterior_image_1_left":
         args.image_key = "observation/image"
-        log.info("--env libero: image_key → observation/image")
+        log.info("--env %s: image_key → observation/image", args.env)
 
     # ── Timing ──
     # LIBERO replans every 5 sim steps (vs robolab's 8-step open-loop),
     # so VLM checks fire ~2× more often per sim time.  Halve
     # check_interval to keep the per-real-time check rate consistent.
-    if args.check_interval == 80:  # parser default
+    if args.env == "libero" and args.check_interval == 80:  # parser default
         args.check_interval = 40
         log.info("--env libero: check_interval → 40 sim steps")
     # subgoal_timeout intentionally NOT overridden for libero — the
@@ -1215,7 +1218,7 @@ def _apply_env_preset(args):
     # ── Disable robolab output symlinking ──
     if args.robolab_output_dir == os.path.expanduser("~/robolab/output"):
         args.robolab_output_dir = ""
-        log.info("--env libero: disabled robolab output symlinking")
+        log.info("--env %s: disabled robolab output symlinking", args.env)
 
 
 def _build_initial_strategy(args, ctx):

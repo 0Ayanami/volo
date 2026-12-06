@@ -17,6 +17,7 @@ from collections import Counter
 import numpy as np
 
 from vlm_orchestrator.signals.base import Metric, MetricResult
+from vlm_orchestrator.vlm.config import DEFAULT_VLM_BASE_URL, resolve_vlm_settings
 
 
 # ── Shared utilities ────────────────────────────────────────────────────────
@@ -103,13 +104,13 @@ class VLMEntropy(Metric):
         self._client = None
 
     def setup(self, **kwargs):
-        import os
         from openai import OpenAI
 
-        self._client = OpenAI(
-            base_url="https://YOUR_VLM_ENDPOINT/v1",
-            api_key=os.environ.get("VLM_API_KEY", ""),
+        settings = resolve_vlm_settings(
+            model=self.vlm_model, fallback_base_url=DEFAULT_VLM_BASE_URL,
         )
+        self._client = OpenAI(**settings.client_kwargs())
+        self.vlm_model = settings.model
 
     def teardown(self):
         self._client = None

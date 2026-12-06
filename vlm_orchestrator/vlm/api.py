@@ -19,6 +19,8 @@ from abc import ABC, abstractmethod
 import numpy as np
 from PIL import Image
 
+from vlm_orchestrator.vlm.config import resolve_vlm_settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -397,7 +399,7 @@ def _extract_instruction_tag(text: str) -> str:
 
 
 class OpenAIVLM(VLMBackend):
-    """VLM backend using OpenAI's vision models (GPT-4o, etc.).
+    """VLM backend for OpenAI-compatible vision models.
 
     ``strategy`` controls which prompt template is used:
 
@@ -431,7 +433,7 @@ class OpenAIVLM(VLMBackend):
 
     def __init__(
         self,
-        model: str = "YOUR_VLM_MODEL",
+        model: str | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = None,
         system_prompt: str | None = None,
@@ -440,7 +442,6 @@ class OpenAIVLM(VLMBackend):
         strategy: str = "direct",
     ):
         import openai
-        import os
 
         if strategy not in self.STRATEGY_PROMPTS:
             raise ValueError(
@@ -448,17 +449,9 @@ class OpenAIVLM(VLMBackend):
             )
         self.strategy = strategy
 
-        kwargs: dict = {}
-        if base_url:
-            kwargs["base_url"] = base_url
-        # Resolve API key: explicit arg > VLM_API_KEY > OPENAI_API_KEY
-        if api_key:
-            kwargs["api_key"] = api_key
-        elif os.environ.get("VLM_API_KEY"):
-            kwargs["api_key"] = os.environ["VLM_API_KEY"]
-        # else: fall through to openai lib's own OPENAI_API_KEY lookup
-        self.client = openai.OpenAI(**kwargs)
-        self.model = model
+        settings = resolve_vlm_settings(model=model, base_url=base_url, api_key=api_key)
+        self.client = openai.OpenAI(**settings.client_kwargs())
+        self.model = settings.model
         self.temperature = temperature
         self.max_tokens = max_tokens if max_tokens is not None else self._DEFAULT_MAX_TOKENS.get(strategy, 300)
         self.system_prompt = system_prompt or self.STRATEGY_PROMPTS[strategy]

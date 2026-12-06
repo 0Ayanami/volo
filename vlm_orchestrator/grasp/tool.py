@@ -2884,31 +2884,18 @@ class GraspToolExecutor:
         orchestrator's main VLM (Claude / Bedrock / GPT — any
         OpenAI-compatible chat backend) for the pointing step.
 
-        Reads VLM_BASE_URL / VLM_MODEL / VLM_API_KEY (or
-        OPENAI_API_KEY) env vars.  Defaults to the placeholder VLM
-        endpoint/model; set these env vars (or the CLI flags) to point at
-        your OpenAI-compatible VLM for the primary subgoal+replan_tools
-        configuration.
+        Uses the shared VLM settings from the environment or project .env.
         """
         import json
-        import os
         from openai import OpenAI
         from vlm_orchestrator.vlm import encode_image_b64, parse_json
+        from vlm_orchestrator.vlm.config import DEFAULT_VLM_BASE_URL, resolve_vlm_settings
 
-        base_url = os.environ.get(
-            "VLM_BASE_URL", "https://YOUR_VLM_ENDPOINT/v1",
-        )
-        model = os.environ.get(
-            "VLM_MODEL", "YOUR_VLM_MODEL",
-        )
-        api_key = (
-            os.environ.get("VLM_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-        )
-        if not api_key:
+        settings = resolve_vlm_settings(fallback_base_url=DEFAULT_VLM_BASE_URL)
+        if not settings.api_key:
             raise RuntimeError(
-                "seg_mode='vlm_sam2' requires VLM_API_KEY or "
-                "OPENAI_API_KEY in the environment."
+                "seg_mode='vlm_sam2' requires VLM_API_KEY, DASHScope "
+                "configuration or OPENAI_API_KEY."
             )
 
         system_prompt = (
@@ -2945,10 +2932,10 @@ class GraspToolExecutor:
             },
         ]
 
-        client = OpenAI(api_key=api_key, base_url=base_url)
+        client = OpenAI(**settings.client_kwargs())
         try:
             response = client.chat.completions.create(
-                model=model,
+                model=settings.model,
                 temperature=0.0,
                 max_tokens=300,
                 messages=messages,

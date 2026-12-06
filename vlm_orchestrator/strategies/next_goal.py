@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -650,6 +650,7 @@ NEXT_ACTION_PARSER = {
 
 # === end of merged prompts ========================================
 from vlm_orchestrator.vlm import encode_image_b64
+from vlm_orchestrator.vlm.config import resolve_vlm_settings
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
 
@@ -817,14 +818,16 @@ class NextGoalStrategy(OrchestrationStrategy):
         """Lazy-initialised OpenAI-compatible client."""
         if self._client is None:
             import openai
-            kwargs: dict = {}
-            if self.config.vlm_base_url:
-                kwargs["base_url"] = self.config.vlm_base_url
-            if self.config.vlm_api_key:
-                kwargs["api_key"] = self.config.vlm_api_key
-            elif os.environ.get("VLM_API_KEY"):
-                kwargs["api_key"] = os.environ["VLM_API_KEY"]
-            self._client = openai.OpenAI(**kwargs)
+
+            settings = resolve_vlm_settings(
+                model=self.config.vlm_model,
+                base_url=self.config.vlm_base_url,
+                api_key=self.config.vlm_api_key,
+            )
+            self._client = openai.OpenAI(**settings.client_kwargs())
+            self.config = replace(
+                self.config, vlm_model=settings.model, vlm_base_url=settings.base_url,
+            )
         return self._client
 
     def _vlm_call(
