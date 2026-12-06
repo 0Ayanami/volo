@@ -38,6 +38,7 @@ For passthrough baselines, point the eval client directly at port 8002 (VLA).
 | [LIBERO-Mem](#libero-mem) | pi0.5 | `.libero-venv` | `examples/libero/run_mem_eval.py` | same as LIBERO |
 | [RoboCasa](#robocasa) | pi0 | `robocasa` | `examples/robocasa/robocasa_eval_client.py` | `pi0_robocasa_pretrain_human300` |
 | [VLABench](#vlabench) | pi0.5 | `vlabench` | `examples/vlabench/vlabench_eval_client.py` | `pi05_ft_vlabench_primitive` |
+| [RoboTwin 2.0](#robotwin-20) | OpenPI ALOHA policy | `robotwin` | `examples/robotwin/robotwin_eval_client.py` | RoboTwin ALOHA qpos checkpoint |
 
 ---
 
@@ -361,6 +362,50 @@ Or use the comparison shell script:
 VLABENCH_ROOT=~/VLABench/VLABench N_EPISODE=3 \
     bash examples/vlabench/run_comparison.sh
 ```
+
+---
+
+### RoboTwin 2.0
+
+Run from the VoLo checkout on the server with an installed RoboTwin 2.0 checkout,
+its scene and embodiment assets, and its native Python environment. The smoke
+test renders the head and wrist cameras and executes one qpos hold action. It
+uses only the simulator. [RoboTwin installation](https://robotwin-platform.github.io/doc/usage/robotwin-install.html)
+
+```bash
+cd /home/zuozhigang/volo
+export ROBOTWIN_ROOT=/path/to/RoboTwin
+export ROBOTWIN_PYTHON=/path/to/robotwin/bin/python
+export VOLO_PYTHON="$PWD/.venv/bin/python"
+
+bash scripts/run_robotwin_eval.sh --smoke --task beat_block_hammer --task-config demo_clean
+```
+
+For a policy rollout, serve a RoboTwin ALOHA qpos checkpoint via OpenPI WebSocket
+on port `8002`, or set `ROBOTWIN_VLA_HOST` and `ROBOTWIN_VLA_PORT`. The simulator
+Python needs `websockets>=13` and `msgpack` for policy runs. Configure the Qwen
+endpoint and API key in the VoLo checkout's `.env` for the default `subgoal` mode.
+
+```bash
+bash scripts/run_robotwin_eval.sh \
+    --task beat_block_hammer --task-config demo_clean \
+    --instruction 'Pick up the hammer and hit the block.' --seed 7 --num-episodes 1
+```
+
+Use `ROBOTWIN_MODE=passthrough` with the same command to compare policy-only
+behavior. The proxy maps the three native camera views to `images.cam_high`,
+`images.cam_left_wrist` and `images.cam_right_wrist` in CHW layout and sends `state`
+and `prompt`. The policy server must apply the checkpoint's normalization and
+return absolute `actions` in RoboTwin order. The default ALOHA embodiment has 14
+values per action: left arm joints, left gripper, right arm joints, right gripper.
+[OpenPI Aloha inputs and outputs](https://github.com/Physical-Intelligence/openpi/blob/main/src/openpi/policies/aloha_policy.py)
+
+The runner evaluates the explicitly selected seed range and instruction. The
+official score additionally filters for expert-solvable seeds and samples
+instructions from the task's evaluation split. Keep those protocol details in
+mind when comparing these runs against the official benchmark. Server logs,
+episode `summary.json`, and the VoLo Git SHA are under `results/robotwin/`.
+[RoboTwin evaluation](https://github.com/RoboTwin-Platform/RoboTwin#5-evaluate-policies-via-xpolicylab)
 
 ---
 

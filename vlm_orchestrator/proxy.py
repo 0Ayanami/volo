@@ -783,6 +783,10 @@ class OrchestratorProxy:
                         renamed["endpoint"] = "infer"
                         renamed["session_id"] = f"ep{state.episode_id}"
                         vla_obs = renamed
+                    elif self.config.vla_obs_key_remap == "robotwin-aloha":
+                        from vlm_orchestrator.protocols.openpi_ws import robotwin_to_aloha
+
+                        vla_obs = robotwin_to_aloha(vla_obs, self.config.prompt_key)
                     logger.debug(
                         f"[VLA SEND #{state.infer_count}] "
                         f"keys={list(vla_obs)[:5]}…"

@@ -568,15 +568,17 @@ def main():
     )
     parser.add_argument(
         "--vla-obs-key-remap",
-        choices=["none", "dreamzero"],
-        default="none",
-        help="Rename exterior-image keys before forwarding to the VLA. "
+        choices=["none", "dreamzero", "robotwin-aloha"],
+        default=None,
+        help="Map observations before forwarding to the VLA. "
              "'dreamzero' maps DROID-convention 1-indexed cameras "
              "(exterior_image_{1,2}_left) to roboarena-convention "
              "0-indexed (exterior_image_{0,1}_left) for DreamZero-DROID's "
              "WAM server. **Only valid with --client-protocol openpi** "
              "(legacy pi05→DZ bridge). For DZ-native clients use "
-             "--client-protocol dreamzero instead. (default: none)",
+             "--client-protocol dreamzero instead. 'robotwin-aloha' maps "
+             "RoboTwin observations to the OpenPI ALOHA input schema "
+             "(default for --env robotwin; otherwise none).",
     )
     parser.add_argument(
         "--client-protocol",
@@ -649,6 +651,12 @@ def main():
     # for LIBERO if the user hasn't explicitly set them.
     # ------------------------------------------------------------------
     _apply_env_preset(args)
+    if args.vla_obs_key_remap is None:
+        args.vla_obs_key_remap = "robotwin-aloha" if args.env == "robotwin" else "none"
+    if args.vla_obs_key_remap == "robotwin-aloha" and (
+        args.backend != "openpi-ws" or args.client_protocol != "openpi"
+    ):
+        parser.error("robotwin-aloha remapping requires an OpenPI client and backend")
 
     # ------------------------------------------------------------------
     # Validate --gt-failure-types
@@ -951,9 +959,10 @@ def _build_strategy(args):
     from vlm_orchestrator.strategies.base import StrategyContext
 
     # Extra image keys depend on the simulation environment.
-    if args.env == "libero":
+    env = getattr(args, "env", "robolab")
+    if env == "libero":
         extra_image_keys = ["observation/wrist_image"]
-    elif args.env == "robotwin":
+    elif env == "robotwin":
         extra_image_keys = ["observation/wrist_image_left", "observation/wrist_image_right"]
     else:
         extra_image_keys = ["observation/wrist_image_left"]

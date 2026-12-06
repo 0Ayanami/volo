@@ -15,6 +15,7 @@ import http
 import logging
 from typing import Awaitable, Callable
 
+import numpy as np
 import websockets.asyncio.server as ws_server
 import websockets.sync.client as ws_client
 
@@ -79,6 +80,19 @@ class OpenpiWsFrontend(Frontend):
 # ──────────────────────────────────────────────────────────────────────
 # Backend
 # ──────────────────────────────────────────────────────────────────────
+
+
+def robotwin_to_aloha(observation: dict, prompt_key: str = "prompt") -> dict:
+    """Pack VoLo's RoboTwin RGB views as CHW inputs for an OpenPI Aloha policy."""
+    return {
+        "images": {
+            "cam_high": np.moveaxis(observation["observation/image"], -1, 0),
+            "cam_left_wrist": np.moveaxis(observation["observation/wrist_image_left"], -1, 0),
+            "cam_right_wrist": np.moveaxis(observation["observation/wrist_image_right"], -1, 0),
+        },
+        "state": observation["observation/state"],
+        "prompt": observation[prompt_key],
+    }
 
 
 class OpenpiWsBackendConnection(BackendConnection):
