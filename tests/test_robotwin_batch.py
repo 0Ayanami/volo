@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -86,3 +87,81 @@ def test_batch_uses_planned_denominators_and_pools_latency_samples(tmp_path):
     markdown = render_markdown(report)
     assert "warming_action_policy" in markdown
     assert "Put down the object" in markdown
+
+
+def test_resume_keeps_first_score_and_joins_usage_within_the_selected_attempt(tmp_path):
+    task = "place_bottle"
+    first_job = tmp_path / "first"
+    retry_job = tmp_path / "retry"
+    stopped_job = tmp_path / "stopped"
+    first_run = tmp_path / "runs" / "first"
+    retry_run = tmp_path / "runs" / "retry"
+    for job, status in (
+        (first_job, "failed phase=runner exit_code=1"),
+        (retry_job, "evaluating"),
+        (stopped_job, "failed phase=policy_startup exit_code=124"),
+    ):
+        job.mkdir()
+        (job / "status.txt").write_text(status + "\n", encoding="utf-8")
+    for job, run in ((first_job, first_run), (retry_job, retry_run)):
+        (job / "run-directory.txt").write_text(str(run), encoding="utf-8")
+
+    def record_proxy_call(run, index, seed, tokens, *, write_metadata=True):
+        directory = run / "proxy" / task / f"episode_{index}"
+        directory.mkdir(parents=True)
+        marker = f"{task}_{seed}"
+        if write_metadata:
+            write_json(directory / "metadata.json", {"client_episode_id": marker})
+        (directory / "vlm_api_calls.jsonl").write_text(json.dumps({
+            "client_episode_id": marker, "status": "ok", "total_tokens": tokens, "latency_s": 1,
+        }) + "\n", encoding="utf-8")
+        return str(directory)
+
+    record_proxy_call(first_run, 1, 10, 10)
+    record_proxy_call(first_run, 2, 11, 5)
+    retry_duplicate_log = record_proxy_call(retry_run, 1, 10, 100)
+    retry_selected_log = record_proxy_call(retry_run, 2, 11, 20, write_metadata=False)
+    for directory, fallback in ((retry_duplicate_log, "wrong"), (retry_selected_log, "selected")):
+        write_json(Path(directory) / "rewrites.jsonl", {"fallback": fallback})
+    record_proxy_call(retry_run, 3, 900, 7)
+
+    first_error = episode(task, 11, success=False, latency=3)
+    first_error.update(termination="error", error={"phase": "policy_inference", "step": 0})
+    retry_success = episode(task, 11, success=True, latency=2)
+    retry_success["proxy_episode_log_dir"] = retry_duplicate_log
+    for run, rows in (
+        (first_run, [episode(task, 10, success=False, latency=1), first_error]),
+        (retry_run, [episode(task, 10, success=True, latency=100), retry_success]),
+    ):
+        write_json(run / "eval" / "summary.json", {"task": task, "task_config": "demo_clean", "episodes": rows})
+    manifest = tmp_path / "manifest.json"
+    write_json(manifest, {"tasks": [{"task": task, "seeds": [10, 11, 12, 13], "attempts": [
+        {"job_dir": first_job.name, "seeds": [10, 11]},
+        {"job_dir": retry_job.name, "seeds": [10, 11, 12]},
+        {"job_dir": stopped_job.name, "seeds": [13]},
+    ]}]})
+
+    report = summarize_batch(manifest)
+
+    assert report["counts"]["scored"] == 2
+    assert report["counts"]["succeeded"] == 1
+    assert report["counts"]["remaining_unscored"] == 2
+    assert report["counts"]["active"] == 1
+    assert report["counts"]["terminal_unrecorded"] == 1
+    assert report["duplicate_scored_results"] == 1
+    assert report["metric_scope"] == "selected_scored_rollouts"
+    assert report["vlm_usage"]["total_tokens_reported"] == 30
+    assert report["vlm_calls_outside_scored_results"] == 3
+    assert report["operational_metrics"]["vlm_usage"]["total_tokens_reported"] == 142
+    assert report["client_round_trip"]["count"] == 2
+    assert report["client_round_trip"]["p95_s"] == pytest.approx(1.95)
+    assert report["operational_metrics"]["client_round_trip"]["count"] == 4
+    first, second, third, fourth = report["tasks"][0]["rollouts"]
+    assert (first["attempt_index"], first["outcome"]) == (1, "task_failed")
+    assert (second["attempt_index"], second["outcome"]) == (2, "succeeded")
+    assert second["vlm_usage"]["total_tokens_reported"] == 20
+    assert second["proxy_episode_log_dir"].endswith("episode_2")
+    assert second["first_vlm_fallback"]["fallback"] == "selected"
+    assert (third["attempt_index"], third["outcome"]) == (2, "pending")
+    assert (fourth["attempt_index"], fourth["outcome"]) == (3, "terminal_unrecorded")
+    assert fourth["job_failure_phase"] == "policy_startup"

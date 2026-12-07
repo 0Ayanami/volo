@@ -51,8 +51,9 @@ def vlm_stats(calls: list[dict]) -> dict:
     }
 
 
-def summarize_run(run_dir: Path) -> dict:
-    report = read_json(run_dir / "eval" / "summary.json")
+def summarize_run(run_dir: Path, *, report: dict | None = None) -> dict:
+    if report is None:
+        report = read_json(run_dir / "eval" / "summary.json")
     proxy_dirs_by_id = {}
     proxy_dirs_by_path = {}
     for path in (run_dir / "proxy").glob("*/episode_*"):
