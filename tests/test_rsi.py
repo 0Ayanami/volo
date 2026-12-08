@@ -80,6 +80,10 @@ def test_edits_are_whitelisted_bounded_and_do_not_touch_the_parent(tmp_path):
     too_long, errors = apply_edits(parent, tmp_path / "v2", [
         {"file": "memory/lift_pot.md", "content": "x" * 5000}], "lift_pot")
     assert too_long == [] and "exceeds" in errors[0]
+    assert json.loads((tmp_path / "v1/policy.json").read_text())["check_interval"] == 20
+    assert not (parent / "prompts/check.md").exists()
+    with pytest.raises(FileExistsError):
+        apply_edits(parent, tmp_path / "v1", [], "lift_pot")
 
 
 def test_policy_edit_accepts_dict_and_merges_with_parent(tmp_path):
@@ -95,10 +99,6 @@ def test_policy_edit_accepts_dict_and_merges_with_parent(tmp_path):
     assert merged["reason"] is True
     assert merged["context"] == {"progress": True, "robot_state": True,
                                  "previous_image": False, "history": 3}
-    assert json.loads((tmp_path / "v1/policy.json").read_text())["check_interval"] == 20
-    assert not (parent / "prompts/check.md").exists()
-    with pytest.raises(FileExistsError):
-        apply_edits(parent, tmp_path / "v1", [], "lift_pot")
 
 
 def test_better_version_is_accepted_and_worse_one_is_rolled_back(tmp_path):
