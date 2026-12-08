@@ -32,6 +32,7 @@ class SessionState:
     # chunk-units, which keeps cadence consistent across VLAs whose
     # action chunks differ in length (pi05=8, gr00t=10, openvla=1).
     episode_step: int = 0
+    robotwin_tool: dict | None = None
     # Step indices at which the last VLM check fired and the current
     # subgoal began.  Replace the chunk-counters
     # ``chunks_since_check`` / ``chunks_on_subgoal`` with step deltas:

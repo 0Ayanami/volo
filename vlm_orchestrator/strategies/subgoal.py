@@ -12,11 +12,14 @@ Three ``check_mode`` options control subgoal transitions:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass
 
 import numpy as np
+
+from vlm_orchestrator.protocols.robotwin_tools import TOOL_PROMPT, validate_tool
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
 from .subgoal_base import (
@@ -129,6 +132,7 @@ class SubgoalConfig:
     vlm_max_tokens: int = 512
     vlm_base_url: str | None = None
     vlm_api_key: str | None = None
+    robotwin_tools: bool = False
 
 
 # ======================================================================
@@ -397,6 +401,12 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             f"{remaining_str}\n\n"
             f"Look at the scene and decide: continue, refine, or next?"
         )
+        use_tools = self.config.robotwin_tools and obs.get("__robotwin_tools") is True
+        if use_tools:
+            text += " You may also choose a corrective tool."
+            feedback = obs.get("__robotwin_tool_result")
+            if isinstance(feedback, dict):
+                text += f"\nMost recent tool outcome: {json.dumps(feedback)}"
 
         extra = self.ctx.get_vlm_extra_images(obs)
         primary_label, extra_labels = self.ctx.vlm_camera_labels
@@ -413,6 +423,8 @@ class SubgoalStrategy(SubgoalBaseStrategy):
                 getattr(self.ctx, "front_image_key", None)
             ),
         )
+        if use_tools:
+            check_prompt += TOOL_PROMPT
         t0 = time.time()
         try:
             raw = self._vlm_call(check_prompt, user_content)
@@ -427,6 +439,20 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             data = parse_json(raw)
             action = data.get("action", "continue")
         except ValueError:
+            action = "continue"
+
+        if action == "tool" and use_tools:
+            state.robotwin_tool = validate_tool(data.get("tool"))
+            state.log({
+                "type": "robotwin_tool_decision",
+                "tool": state.robotwin_tool,
+                "step": state.episode_step,
+                "subgoal_idx": state.current_subgoal_idx,
+                "vlm_latency_s": round(elapsed, 2),
+            })
+            if state.robotwin_tool is not None:
+                self._store_vlm_check(state, done=False, action="tool")
+                return obs, state
             action = "continue"
 
         if action == "next":

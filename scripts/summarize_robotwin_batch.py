@@ -168,6 +168,8 @@ def read_attempt(root: Path, task: dict, spec: dict, index: int, seen_runs: dict
                 for field in ("task_config", "instruction"):
                     if task.get(field) and raw_report.get(field) != task[field]:
                         raise ValueError(f"Task {field} differs from the manifest in {raw_summary}")
+                if "robotwin_tools" in task and raw_report.get("robotwin_tools", False) != task["robotwin_tools"]:
+                    raise ValueError(f"RoboTwin tool mode differs from the manifest in {raw_summary}")
                 attempt["raw_episodes"] = {row["episode_id"]: row for row in raw_report["episodes"]}
                 run_report = summarize_run(run_dir, report=raw_report)
             (attempt["calls_by_dir"], attempt["proxy_dirs_by_episode"],

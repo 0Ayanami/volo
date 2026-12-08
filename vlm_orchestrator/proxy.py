@@ -603,6 +603,7 @@ class OrchestratorProxy:
                 # inside process() don't block the asyncio event loop.
                 # This keeps websocket ping/pong alive and prevents the
                 # eval client from disconnecting due to ping timeouts.
+                state.robotwin_tool = None
                 obs, state = await asyncio.to_thread(
                     self.config.strategy.process, obs, state,
                 )
@@ -816,6 +817,8 @@ class OrchestratorProxy:
                         response = {"actions": _np.asarray(response)}
 
                 # Attach orchestrator metadata to response
+                if state.robotwin_tool is not None:
+                    response["orchestrator_robotwin_tool"] = state.robotwin_tool
                 if state.rewritten_instruction is not None:
                     response["orchestrator_instruction"] = (
                         state.rewritten_instruction

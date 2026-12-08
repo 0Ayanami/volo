@@ -17,7 +17,12 @@ proxy_port=${ROBOTWIN_PROXY_PORT:-8019}
 vla_host=${ROBOTWIN_VLA_HOST:-127.0.0.1}
 vla_port=${ROBOTWIN_VLA_PORT:-8002}
 mode=${ROBOTWIN_MODE:-subgoal}
+proxy_tools=()
 client=("$sim_python" -u -m examples.robotwin.robotwin_eval_client)
+if [[ "${ROBOTWIN_TOOLS:-0}" == 1 ]]; then
+    proxy_tools+=(--robotwin-tools)
+    client+=(--robotwin-tools)
+fi
 smoke=false
 
 for arg in "$@"; do
@@ -51,6 +56,7 @@ try:
 except KeyboardInterrupt:
     pass
 ' --env robotwin --mode "$mode"
+       "${proxy_tools[@]}"
        --host "$proxy_host" --port "$proxy_port" --vla-host "$vla_host"
        --vla-port "$vla_port" --log-dir "$run_dir/proxy")
 "${proxy[@]}" > "$run_dir/proxy.log" 2>&1 &

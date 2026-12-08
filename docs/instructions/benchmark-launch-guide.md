@@ -175,6 +175,12 @@ CUDA_VISIBLE_DEVICES=2 ROBOTWIN_VLA_HOST=127.0.0.1 ROBOTWIN_VLA_PORT=18020 \
 
 `--smoke` 仅渲染并执行一次保持动作，用于检查环境。实际联通以策略探测返回有限的 `(50, 14)` 动作、随后 `eval/summary.json` 有计分回合为准。
 
+### 工具组对照
+
+在 `subgoal` 启动命令前加 `ROBOTWIN_TOOLS=1` 可让 Qwen 在原有进度检查中请求 `set_gripper` 或 `move_tcp`。前者控制单侧夹爪，后者使用 RoboTwin 的末端位姿执行接口，每次沿一个世界坐标轴移动 2 或 4 厘米。每次工具调用占用一个原生动作步并重新观测，随后继续使用 π0.5。保持同一清单和模型，使用独立的输出目录。批次工具组的每个任务项应设置 `"robotwin_tools": true`，以校验原始结果确实来自工具模式。相同环境变量也要用于该批次的每次续跑。
+
+`rewrites.jsonl` 中的 `robotwin_tool_decision` 保存 Qwen 的工具决策。`eval/summary.json` 记录实际执行、目标与误差，批次 JSON 逐轮保留 `robotwin_tool_calls`。夹爪关节是否移动和物体是否被抓住分别由关节反馈和任务原生成功条件体现。此组评估的是基于图像选择的低层纠偏工具，无需额外的物体真值输入或外部抓放服务。
+
 ### 结果文件
 
 - 单任务原始判分在实际运行目录的 `eval/summary.json`，代理逐轮记录在 `proxy/<task>/episode_*/`。`rewrites.jsonl` 保存规划与进度决策，`vlm_api_calls.jsonl` 保存 API 状态、token 和时延。

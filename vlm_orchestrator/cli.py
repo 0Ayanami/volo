@@ -165,6 +165,10 @@ def main():
              "tasks and timer cycling for unordered tasks.",
     )
     parser.add_argument(
+        "--robotwin-tools", action="store_true",
+        help="Allow RoboTwin subgoal checks to request bounded simulator tools.",
+    )
+    parser.add_argument(
         "--check-interval",
         type=int,
         default=80,
@@ -776,6 +780,8 @@ def main():
     if args.env == "robotwin":
         if args.mode == "tool_chain" or args.recovery_mode not in (None, "replan"):
             parser.error("--env robotwin supports policy actions and VLM replan recovery")
+    if args.robotwin_tools and (args.env, args.mode, args.subgoal_check_mode) != ("robotwin", "subgoal", "vlm"):
+        parser.error("--robotwin-tools requires --env robotwin --mode subgoal --subgoal-check-mode vlm")
 
     # recovery-mode without failure-monitor makes no sense
     if args.recovery_mode is not None and args.failure_monitor is None:
@@ -1105,6 +1111,7 @@ def _build_strategy(args):
 
         subgoal_config = SubgoalConfig(
             check_mode=args.subgoal_check_mode,
+            robotwin_tools=args.robotwin_tools,
             check_interval=args.check_interval,
             subgoal_timeout=args.subgoal_timeout,
             vlm_model=args.vlm_model,

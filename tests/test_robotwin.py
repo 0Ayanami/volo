@@ -223,6 +223,55 @@ def test_smoke_episode_applies_one_hold_and_saves_camera_images(robotwin_obs, ep
     assert env.closed
 
 
+def test_opt_in_tool_uses_one_native_step_before_reobserving(robotwin_obs, episode_args):
+    from types import SimpleNamespace
+
+    env = FakeRoboTwinTask(robotwin_obs, success_after=2)
+    env.robot = SimpleNamespace(get_normal_real_gripper_val=lambda: [0.8, 1.0])
+    episode_args.robotwin_tools = True
+    command = {"name": "set_gripper", "arm": "right", "position": "close"}
+    calls = []
+
+    def infer(wire):
+        calls.append(wire)
+        if wire["__step"] == 0:
+            return {"orchestrator_robotwin_tool": command, "actions": np.ones((1, 14))}
+        return {"actions": np.ones((1, 14))}
+
+    result = run_episode(env, args=episode_args, config={}, seed=12, episode_id="tool", infer=infer)
+    assert [wire["__step"] for wire in calls] == [0, 1]
+    assert all(wire["__robotwin_tools"] is True for wire in calls)
+    actual = env.targets[0]
+    np.testing.assert_array_equal(actual[:13], robotwin_obs["joint_action"]["vector"][:13])
+    assert actual[13] == 0
+    assert calls[1]["__robotwin_tool_result"]["tool"] == command
+    assert result["inferences"][0]["robotwin_tool"]["status"] == "executed"
+    assert result["termination"] == "task_success"
+
+
+def test_tcp_tool_rejects_unbounded_distance_and_preserves_other_arm():
+    from types import SimpleNamespace
+
+    from examples.robotwin.robotwin_eval_client import execute_robotwin_tool
+    from vlm_orchestrator.protocols.robotwin_tools import validate_tool
+
+    pose = {"left": [0, 0, 1, 1, 0, 0, 0], "right": [1, 0, 2, 1, 0, 0, 0]}
+    calls = []
+    env = SimpleNamespace(
+        get_arm_pose=pose.__getitem__,
+        take_action=lambda target, *, action_type: calls.append((target, action_type)),
+    )
+    request = {"name": "move_tcp", "arm": "right", "axis": "z", "centimeters": 2}
+    assert validate_tool({**request, "centimeters": 40}) is None
+    assert validate_tool({**request, "centimeters": True}) is None
+    result = execute_robotwin_tool(env, np.ones(14), validate_tool(request))
+    target, action_type = calls[0]
+    assert action_type == "ee"
+    np.testing.assert_allclose(target[:7], pose["left"])
+    np.testing.assert_allclose(target[8:15], [1, 0, 2.02, 1, 0, 0, 0])
+    assert result["tcp_target_error_m"] == 0.02
+
+
 def test_episode_closes_on_invalid_action_without_stepping(robotwin_obs, episode_args):
     env = FakeRoboTwinTask(robotwin_obs)
 

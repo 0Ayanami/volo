@@ -23,6 +23,8 @@ import time
 
 import numpy as np
 
+from vlm_orchestrator.protocols.robotwin_tools import validate_tool
+
 
 LOGGER = logging.getLogger(__name__)
 CAMERA_KEYS = {
@@ -128,6 +130,35 @@ def validate_actions(actions, action_dim: int) -> np.ndarray:
     return chunk
 
 
+def execute_robotwin_tool(env, state: np.ndarray, tool: dict) -> dict:
+    """Apply a single validated simulator action and report the measured outcome."""
+    arm = tool["arm"]
+    arm_index = 0 if arm == "left" else 1
+    if state.shape != (14,):
+        return {"status": "unsupported_action_shape"}
+    if tool["name"] == "set_gripper":
+        index = 6 + arm_index * 7
+        target = state.copy()
+        target[index] = float(tool["position"] == "open")
+        env.take_action(target, action_type="qpos")
+        actual = float(env.robot.get_normal_real_gripper_val()[arm_index])
+        return {
+            "status": "executed", "gripper_target": float(target[index]),
+            "gripper_actual": round(actual, 4) if math.isfinite(actual) else None,
+        }
+
+    pose = np.asarray([env.get_arm_pose("left"), env.get_arm_pose("right")], dtype=np.float64)
+    if pose.shape != (2, 7) or not np.isfinite(pose).all():
+        return {"status": "invalid_tcp_pose"}
+    axis = "xyz".index(tool["axis"])
+    pose[arm_index, axis] += tool["centimeters"] / 100
+    target = np.column_stack((pose, state[[6, 13]])).flatten()
+    env.take_action(target, action_type="ee")
+    actual = np.asarray(env.get_arm_pose(arm), dtype=np.float64)[:3]
+    distance = float(np.linalg.norm(actual - pose[arm_index, :3]))
+    return {"status": "executed", "tcp_target_error_m": round(distance, 4) if math.isfinite(distance) else None}
+
+
 @contextmanager
 def _connect_policy(host: str, port: int):
     from websockets.sync.client import connect
@@ -216,6 +247,8 @@ def run_episode(
     instruction = args.instruction or args.task.replace("_", " ")
     result = _episode_report(episode_id, seed)
     record_state = getattr(args, "record_task_state", False)
+    use_tools = getattr(args, "robotwin_tools", False)
+    last_tool = None
     diagnostic = first_image = last_image = None
     if record_state:
         try:
@@ -239,6 +272,10 @@ def run_episode(
                 episode_id=episode_id, step=step,
             )
             state = wire["observation/state"]
+            if use_tools:
+                wire["__robotwin_tools"] = True
+                if last_tool is not None:
+                    wire["__robotwin_tool_result"] = last_tool
             result["action_dim"] = state.size
             if record_state:
                 last_image = (step, wire["observation/image"].copy())
@@ -274,6 +311,15 @@ def run_episode(
                 log_dir = response.get("orchestrator_episode_log_dir")
                 if log_dir:
                     result["proxy_episode_log_dir"] = log_dir
+                if use_tools and (tool := validate_tool(response.get("orchestrator_robotwin_tool"))) is not None:
+                    phase = "simulator_tool"
+                    last_tool = {"tool": tool, "step": step}
+                    inference["robotwin_tool"] = last_tool
+                    last_tool.update(execute_robotwin_tool(env, state, tool))
+                    if last_tool["status"] == "executed":
+                        result["steps"] += 1
+                        _observe_task_state(diagnostic, env, result)
+                        continue
                 actions = response["actions"]
             phase = "action_decode"
             chunk = validate_actions(actions, state.size)
@@ -355,6 +401,7 @@ def main() -> None:
                         help="Record episode exceptions and attempt the remaining seeds")
     parser.add_argument("--record-task-state", action="store_true",
                         help="Record available task diagnostics and first and last policy views")
+    parser.add_argument("--robotwin-tools", action="store_true", help="Execute bounded tool requests from the proxy")
     parser.add_argument("--smoke", action="store_true",
                         help="Render an observation and take one hold action without a policy")
     args = parser.parse_args()
@@ -387,7 +434,8 @@ def main() -> None:
         "num_episodes_requested": len(seeds),
         "max_steps": args.max_steps,
         "replan_steps": args.replan_steps,
-        "step_unit": "qpos_action",
+        "step_unit": "simulator_action" if args.robotwin_tools else "qpos_action",
+        "robotwin_tools": args.robotwin_tools,
         "record_task_state": args.record_task_state,
         "episodes": [],
     }
