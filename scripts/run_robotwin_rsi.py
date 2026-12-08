@@ -23,6 +23,7 @@ import datetime as dt
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,8 +38,75 @@ def git_sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
+def _available_ram_mib() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        return 10**9
+    return 0
+
+
+def _gpu_free_mib() -> list[tuple[int, int]]:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    gpus = []
+    for line in out.strip().splitlines():
+        if not line.strip():
+            continue
+        idx, free = [int(x.strip()) for x in line.split(",")[:2]]
+        gpus.append((idx, free))
+    return gpus
+
+
+def select_gpus(policy_gpu: str, sim_gpu: str, *, policy_min_mib: int = 16384,
+                sim_min_mib: int = 6144, ram_min_mib: int = 12288,
+                wait_timeout_s: int = 7200) -> tuple[int, int]:
+    """Wait for sufficient RAM and GPU headroom, selecting freest GPUs for 'auto'."""
+    if policy_gpu != "auto" and sim_gpu != "auto":
+        return int(policy_gpu), int(sim_gpu)
+    deadline = time.monotonic() + wait_timeout_s
+    healthy = 0
+    chosen: tuple[int, int] | None = None
+    while True:
+        ram = _available_ram_mib()
+        gpus = _gpu_free_mib()
+        by_free = sorted(gpus, key=lambda item: item[1], reverse=True)
+        free_map = dict(gpus)
+        p_idx = int(policy_gpu) if policy_gpu != "auto" else (by_free[0][0] if by_free else -1)
+        p_free = free_map.get(p_idx, 0)
+        if sim_gpu != "auto":
+            s_idx = int(sim_gpu)
+        else:
+            others = [g for g in by_free if g[0] != p_idx and g[1] >= sim_min_mib]
+            s_idx = others[0][0] if others else p_idx
+        s_free = free_map.get(s_idx, 0)
+        same_ok = (p_idx != s_idx) or (p_free >= policy_min_mib + sim_min_mib)
+        if ram >= ram_min_mib and p_free >= policy_min_mib and s_free >= sim_min_mib and same_ok:
+            healthy += 1
+            chosen = (p_idx, s_idx)
+            if healthy >= 2:
+                print(f"[rsi] admitted: ram={ram} MiB, policy_gpu={p_idx} ({p_free} MiB), "
+                      f"sim_gpu={s_idx} ({s_free} MiB)", flush=True)
+                return chosen
+            time.sleep(5)
+            continue
+        healthy = 0
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"resource admission timed out: ram={ram} MiB (need {ram_min_mib}), "
+                f"gpus={gpus}")
+        print(f"[rsi] waiting for headroom: ram={ram}/{ram_min_mib} MiB, "
+              f"gpus={gpus}", flush=True)
+        time.sleep(30)
+
+
 def make_evaluator(args):
     def evaluate(version: str, version_dir: Path, eval_dir: Path) -> Path:
+        policy_gpu, sim_gpu = select_gpus(str(args.policy_gpu), str(args.sim_gpu))
         job = eval_dir / "job"
         job.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
@@ -46,8 +114,8 @@ def make_evaluator(args):
             VLM_MODEL=args.vlm_model,
             VOLO_SUITE_GIT_SHA=git_sha(),
             VOLO_CHECKPOINT_DIR=str(ROOT / "data/robotwin-pi05-baseline" / args.task),
-            VOLO_POLICY_GPU=str(args.policy_gpu),
-            VOLO_SIM_GPU=str(args.sim_gpu),
+            VOLO_POLICY_GPU=str(policy_gpu),
+            VOLO_SIM_GPU=str(sim_gpu),
             VOLO_ORBAX_RESTORE_GB="6",
             VOLO_POLICY_STARTUP_TIMEOUT_S="1800",
             ROBOTWIN_HARNESS_DIR=str(version_dir),
@@ -93,8 +161,8 @@ def main() -> None:
     parser.add_argument("--vlm-model", default=os.environ.get("VLM_MODEL", "qwen3-vl-plus"))
     parser.add_argument("--reflection-model", help="default: same as --vlm-model")
     parser.add_argument("--reflection-temperature", type=float, default=0.2)
-    parser.add_argument("--policy-gpu", type=int, default=0)
-    parser.add_argument("--sim-gpu", type=int, default=2)
+    parser.add_argument("--policy-gpu", default="auto", help="physical GPU index or 'auto'")
+    parser.add_argument("--sim-gpu", default="auto", help="physical GPU index or 'auto'")
     args = parser.parse_args()
     if not 1 <= len(args.seeds) <= 5:
         parser.error("the single-task runner accepts 1-5 seeds")
