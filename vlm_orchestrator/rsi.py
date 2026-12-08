@@ -199,6 +199,16 @@ def _limit_for(relative: str) -> int | None:
             "memory": MAX_CHARS["memory"]}.get(folder)
 
 
+def _merge_policy(base: dict, patch: dict) -> dict:
+    merged = dict(base)
+    for key, value in patch.items():
+        if key in ("context", "stall_trigger") and isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
 def apply_edits(parent: Path, child: Path, edits: object, task: str) -> tuple[list[str], list[str]]:
     """Copy *parent* to *child* and apply whitelisted, bounded edits."""
     if child.exists():
@@ -214,18 +224,36 @@ def apply_edits(parent: Path, child: Path, edits: object, task: str) -> tuple[li
         if relative not in allowed:
             errors.append(f"{relative!r} is not an editable file")
             continue
-        if not isinstance(content, str):
-            errors.append(f"{relative}: content must be text")
-            continue
         if relative == "policy.json":
-            try:
-                policy, warnings = validate_policy(json.loads(content))
-            except json.JSONDecodeError as exc:
-                errors.append(f"policy.json: invalid JSON ({exc})")
+            if isinstance(content, dict):
+                raw_patch = content
+            elif isinstance(content, str):
+                try:
+                    raw_patch = json.loads(content)
+                except json.JSONDecodeError as exc:
+                    errors.append(f"policy.json: invalid JSON ({exc})")
+                    continue
+            else:
+                errors.append("policy.json: content must be a JSON object or string")
                 continue
+            if not isinstance(raw_patch, dict):
+                errors.append("policy.json: content must be a JSON object")
+                continue
+            parent_policy_path = parent / "policy.json"
+            base_raw = {}
+            if parent_policy_path.is_file():
+                try:
+                    base_raw = json.loads(parent_policy_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    base_raw = {}
+            base_policy, _ = validate_policy(base_raw)
+            policy, warnings = validate_policy(_merge_policy(base_policy, raw_patch))
             errors += [f"policy.json: {w}" for w in warnings]
             content = json.dumps(policy, indent=2) + "\n"
         else:
+            if not isinstance(content, str):
+                errors.append(f"{relative}: content must be text")
+                continue
             limit = _limit_for(relative)
             if limit and len(content) > limit:
                 errors.append(f"{relative}: {len(content)} characters exceeds the {limit} limit")

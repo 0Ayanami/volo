@@ -80,6 +80,21 @@ def test_edits_are_whitelisted_bounded_and_do_not_touch_the_parent(tmp_path):
     too_long, errors = apply_edits(parent, tmp_path / "v2", [
         {"file": "memory/lift_pot.md", "content": "x" * 5000}], "lift_pot")
     assert too_long == [] and "exceeds" in errors[0]
+
+
+def test_policy_edit_accepts_dict_and_merges_with_parent(tmp_path):
+    v0 = tmp_path / "v0"
+    v0.mkdir()
+    (v0 / "policy.json").write_text(json.dumps({
+        "check_interval": 50, "context": {"robot_state": True, "progress": True}}))
+    applied, errors = apply_edits(v0, tmp_path / "v1", [
+        {"file": "policy.json", "content": {"reason": True, "context": {"history": 3}}}], "lift_pot")
+    assert applied == ["policy.json"] and errors == []
+    merged = json.loads((tmp_path / "v1/policy.json").read_text())
+    assert merged["check_interval"] == 50
+    assert merged["reason"] is True
+    assert merged["context"] == {"progress": True, "robot_state": True,
+                                 "previous_image": False, "history": 3}
     assert json.loads((tmp_path / "v1/policy.json").read_text())["check_interval"] == 20
     assert not (parent / "prompts/check.md").exists()
     with pytest.raises(FileExistsError):
