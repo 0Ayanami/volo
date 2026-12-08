@@ -545,3 +545,121 @@ class RSILoop:
                 f"{s['mean_elapsed_s']:.0f} | {s['vlm_tokens']} | {s['tool_calls']} | "
                 f"{', '.join(r.get('files', [])) or '-'} | {r.get('reason', '')} |")
         return "\n".join(lines) + "\n"
+
+
+SequentialEvaluator = Callable[[str, int, Path, Path], Path]
+
+
+class SequentialRSILoop(RSILoop):
+    """Online 1-seed-per-round RSI: 5 rounds across 5 seeds = 5 episodes/task.
+
+    Round 1 runs ``seeds[0]`` with ``v0``.  After each round, reflection edits
+    the current best harness to produce an immutable ``v1..v{N-1}`` for the
+    next seed.  A version that regresses is marked ``rejected`` so the next
+    round branches from the previous best (rollback).
+    """
+
+    def __init__(self, *, evaluate_seed: SequentialEvaluator, **kwargs):
+        self._evaluate_seed = evaluate_seed
+        super().__init__(evaluate=lambda *_: Path(), **kwargs)
+
+    def _evaluate_one(self, version: str, seed: int) -> tuple[Score, Path | None]:
+        eval_dir = self.root / "evals" / version
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        self.log(f"[rsi-seq] evaluating {version} on seed {seed}")
+        try:
+            run_dir = self._evaluate_seed(version, seed, self._version_dir(version), eval_dir)
+        except Exception as exc:
+            self.log(f"[rsi-seq] evaluation of {version} (seed {seed}) failed: {exc}")
+            return Score(problem=f"evaluation failed: {exc}"), None
+        score = score_run(run_dir, [seed])
+        (eval_dir / "result.json").write_text(
+            json.dumps({"seed": seed, "run_dir": str(run_dir), "score": asdict(score)}, indent=2) + "\n",
+            encoding="utf-8")
+        return score, run_dir
+
+    def run(self) -> dict:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.state["mode"] = "sequential"
+        if not self.state["rounds"]:
+            v0 = self._version_dir("v0")
+            if not v0.exists():
+                if self.seed_harness:
+                    shutil.copytree(self.seed_harness, v0)
+                else:
+                    write_seed(v0)
+            seed0 = self.seeds[0]
+            score, run_dir = self._evaluate_one("v0", seed0)
+            self._record({
+                "version": "v0", "parent": None, "seed": seed0,
+                "status": "baseline" if score.valid else "invalid",
+                "score": asdict(score), "run_dir": str(run_dir) if run_dir else None,
+                "files": [],
+            })
+            self.state["best"] = "v0"
+            self._save()
+
+        while len(self.state["rounds"]) < len(self.seeds):
+            round_idx = len(self.state["rounds"])
+            seed = self.seeds[round_idx]
+            version = f"v{round_idx}"
+            best = self._round(self.state["best"])
+            last = self.state["rounds"][-1]
+            # Only reflect when we have at least one valid run_dir as evidence
+            source = best if best.get("run_dir") else (last if last.get("run_dir") else None)
+            patch = self._next_version(source, last) if source else None
+            if patch is None:
+                # Keep running remaining seeds with a clean copy of best
+                child = self._version_dir(version)
+                if child.exists():
+                    shutil.rmtree(child)
+                shutil.copytree(self._version_dir(best["version"]), child)
+                patch = {"version": version, "parent": best["version"], "files": [],
+                         "hypothesis": "no edit applied; reused parent"}
+            if self.reflect_only:
+                self.state["stopped"] = f"reflect-only: wrote {version} without evaluating"
+                break
+            score, run_dir = self._evaluate_one(version, seed)
+            best_score = Score(**best["score"])
+            better, reason = is_better(score, best_score, self.min_gain)
+            # In sequential mode, if best wasn't valid, any valid run becomes best
+            if not best_score.valid and score.valid:
+                better, reason = True, "first valid rollout"
+            status = "accepted" if better else ("invalid" if not score.valid else "rejected")
+            self.log(f"[rsi-seq] {version} (seed {seed}): {status} - {reason}")
+            self._record({
+                "version": version, "parent": best["version"], "seed": seed,
+                "status": status, "reason": reason, "score": asdict(score),
+                "run_dir": str(run_dir) if run_dir else None,
+                "files": patch["files"], "hypothesis": patch.get("hypothesis"),
+            })
+            if better:
+                self.state["best"] = version
+                self._save()
+        if not self.state.get("stopped"):
+            self.state["stopped"] = "completed all sequential rounds"
+        self._save()
+        return self.state
+
+    def report(self) -> str:
+        rounds = self.state["rounds"]
+        total_ok = sum(r["score"]["successes"] for r in rounds)
+        total_ep = sum(r["score"]["episodes"] for r in rounds)
+        lines = [
+            f"# Sequential RSI report: {self.task}", "",
+            f"Total: **{total_ok}/{total_ep}** across {len(rounds)} rounds; "
+            f"best harness: **{self.state['best']}**"
+            + (f" ({self.state['stopped']})" if self.state.get("stopped") else ""),
+            "",
+            "| Round | Version | Parent | Seed | Status | Success | Steps | Wall s | VLM tokens | Tool calls | Files | Reason |",
+            "| ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        ]
+        for idx, r in enumerate(rounds, 1):
+            s = r["score"]
+            lines.append(
+                f"| {idx} | {r['version']} | {r.get('parent') or '-'} | {r.get('seed', '-')} | "
+                f"{r['status']} | {s['successes']}/{s['episodes']} | {s['mean_steps']:.0f} | "
+                f"{s['mean_elapsed_s']:.0f} | {s['vlm_tokens']} | {s['tool_calls']} | "
+                f"{', '.join(r.get('files', [])) or '-'} | {r.get('reason', '')} |"
+            )
+        return "\n".join(lines) + "\n"

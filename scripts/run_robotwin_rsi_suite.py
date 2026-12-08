@@ -41,7 +41,7 @@ def _is_done(state: dict | None, max_rounds: int) -> bool:
     return len(state["rounds"]) - 1 >= max_rounds
 
 
-def _render_report(suite_dir: Path, tasks: list[dict]) -> tuple[dict, str]:
+def _render_report(suite_dir: Path, tasks: list[dict], *, sequential: bool = False) -> tuple[dict, str]:
     rows = []
     v0_ok = v0_n = best_ok = best_n = 0
     for spec in tasks:
@@ -52,12 +52,36 @@ def _render_report(suite_dir: Path, tasks: list[dict]) -> tuple[dict, str]:
         if not state or not state.get("rounds"):
             rows.append({
                 "task": name, "status": "pending", "v0_success": v0_score,
-                "best_version": "-", "best_success": v0_score, "planned": planned,
+                "best_version": "-", "best_success": 0 if sequential else v0_score, "planned": planned,
                 "rounds_run": 0, "v0_mean_steps": None, "best_mean_steps": None,
                 "best_tool_calls": 0, "stopped": None,
             })
             continue
         rounds = state["rounds"]
+        if sequential or state.get("mode") == "sequential":
+            rsi_ok = sum(r["score"]["successes"] for r in rounds)
+            rsi_ep = sum(r["score"]["episodes"] for r in rounds)
+            steps_list = [r["score"]["mean_steps"] for r in rounds if r["score"]["episodes"] > 0]
+            rsi_steps = round(sum(steps_list) / len(steps_list), 1) if steps_list else None
+            rsi_tools = sum(r["score"].get("tool_calls", 0) for r in rounds)
+            v0_ok += v0_score
+            v0_n += planned
+            best_ok += rsi_ok
+            best_n += rsi_ep
+            rows.append({
+                "task": name,
+                "status": "completed" if state.get("stopped") else "running",
+                "v0_success": v0_score,
+                "best_version": state["best"],
+                "best_success": rsi_ok,
+                "planned": planned,
+                "rounds_run": len(rounds),
+                "v0_mean_steps": None,
+                "best_mean_steps": rsi_steps,
+                "best_tool_calls": rsi_tools,
+                "stopped": state.get("stopped"),
+            })
+            continue
         v0 = rounds[0]["score"]
         best_r = next(r for r in rounds if r["version"] == state["best"])
         best = best_r["score"]
@@ -121,6 +145,8 @@ def main() -> None:
     parser.add_argument("--min-gain", type=float, default=0.05)
     parser.add_argument("--tools", action="store_true", default=True)
     parser.add_argument("--no-tools", dest="tools", action="store_false")
+    parser.add_argument("--sequential", action="store_true",
+                        help="1 seed per round x 5 rounds per task = 50 total rollouts")
     parser.add_argument("--vlm-model", default=os.environ.get("VLM_MODEL", "qwen3-vl-plus"))
     parser.add_argument("--policy-gpu", default="auto")
     parser.add_argument("--sim-gpu", default="auto")
@@ -147,7 +173,7 @@ def main() -> None:
             shutil.copytree(Path(src).expanduser().resolve(), dst)
 
     def flush():
-        data, md = _render_report(suite_dir, tasks)
+        data, md = _render_report(suite_dir, tasks, sequential=args.sequential)
         (suite_dir / "suite_report.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         (suite_dir / "suite_report.md").write_text(md, encoding="utf-8")
 
@@ -170,7 +196,6 @@ def main() -> None:
             "--instruction", spec["instruction"],
             "--seeds", *map(str, spec["seeds"]),
             "--policy-config", spec["policy_config"],
-            "--v0-run-dir", spec["run_dir"],
             "--experiment-dir", str(task_dir),
             "--max-rounds", str(args.max_rounds),
             "--min-gain", str(args.min_gain),
@@ -178,6 +203,10 @@ def main() -> None:
             "--policy-gpu", str(args.policy_gpu),
             "--sim-gpu", str(args.sim_gpu),
         ]
+        if args.sequential:
+            cmd.append("--sequential")
+        else:
+            cmd.extend(["--v0-run-dir", spec["run_dir"]])
         if args.tools:
             cmd.append("--tools")
         task_dir.mkdir(parents=True, exist_ok=True)

@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from vlm_orchestrator.rsi import RSILoop, call_reflection_model  # noqa: E402
+from vlm_orchestrator.rsi import RSILoop, SequentialRSILoop, call_reflection_model  # noqa: E402
 
 RUNNER = ROOT / "results/robotwin/pre-rsi-suite-setup/run_pace_task_complete.sh"
 
@@ -104,36 +104,47 @@ def select_gpus(policy_gpu: str, sim_gpu: str, *, policy_min_mib: int = 16384,
         time.sleep(30)
 
 
+def _run_seeds(args, seeds: list[int], version_dir: Path, eval_dir: Path) -> Path:
+    policy_gpu, sim_gpu = select_gpus(str(args.policy_gpu), str(args.sim_gpu))
+    job = eval_dir / "job"
+    job.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        VLM_MODEL=args.vlm_model,
+        VOLO_SUITE_GIT_SHA=git_sha(),
+        VOLO_CHECKPOINT_DIR=str(ROOT / "data/robotwin-pi05-baseline" / args.task),
+        VOLO_POLICY_GPU=str(policy_gpu),
+        VOLO_SIM_GPU=str(sim_gpu),
+        VOLO_ORBAX_RESTORE_GB="6",
+        VOLO_POLICY_STARTUP_TIMEOUT_S="1800",
+        ROBOTWIN_HARNESS_DIR=str(version_dir),
+    )
+    if args.tools:
+        env["ROBOTWIN_TOOLS"] = "1"
+    command = ["bash", str(RUNNER), str(job), args.task,
+               args.policy_config or f"pi05_robotwin_{args.task}", args.instruction,
+               *map(str, seeds)]
+    with (job / "driver.log").open("w") as log:
+        code = subprocess.run(command, cwd=ROOT, env=env, stdout=log,
+                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+    status = (job / "status.txt").read_text().strip() if (job / "status.txt").is_file() else "missing"
+    if code != 0 or status != "completed":
+        raise RuntimeError(f"runner exit {code}, status {status!r}; see {job / 'driver.log'}")
+    return Path((job / "run-directory.txt").read_text().strip())
+
+
 def make_evaluator(args):
     def evaluate(version: str, version_dir: Path, eval_dir: Path) -> Path:
-        policy_gpu, sim_gpu = select_gpus(str(args.policy_gpu), str(args.sim_gpu))
-        job = eval_dir / "job"
-        job.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
-        env.update(
-            VLM_MODEL=args.vlm_model,
-            VOLO_SUITE_GIT_SHA=git_sha(),
-            VOLO_CHECKPOINT_DIR=str(ROOT / "data/robotwin-pi05-baseline" / args.task),
-            VOLO_POLICY_GPU=str(policy_gpu),
-            VOLO_SIM_GPU=str(sim_gpu),
-            VOLO_ORBAX_RESTORE_GB="6",
-            VOLO_POLICY_STARTUP_TIMEOUT_S="1800",
-            ROBOTWIN_HARNESS_DIR=str(version_dir),
-        )
-        if args.tools:
-            env["ROBOTWIN_TOOLS"] = "1"
-        command = ["bash", str(RUNNER), str(job), args.task,
-                   args.policy_config or f"pi05_robotwin_{args.task}", args.instruction,
-                   *map(str, args.seeds)]
-        with (job / "driver.log").open("w") as log:
-            code = subprocess.run(command, cwd=ROOT, env=env, stdout=log,
-                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
-        status = (job / "status.txt").read_text().strip() if (job / "status.txt").is_file() else "missing"
-        if code != 0 or status != "completed":
-            raise RuntimeError(f"runner exit {code}, status {status!r}; see {job / 'driver.log'}")
-        return Path((job / "run-directory.txt").read_text().strip())
+        return _run_seeds(args, args.seeds, version_dir, eval_dir)
 
     return evaluate
+
+
+def make_sequential_evaluator(args):
+    def evaluate_seed(version: str, seed: int, version_dir: Path, eval_dir: Path) -> Path:
+        return _run_seeds(args, [seed], version_dir, eval_dir)
+
+    return evaluate_seed
 
 
 def main() -> None:
@@ -157,6 +168,8 @@ def main() -> None:
     parser.add_argument("--keep-going", action="store_true",
                         help="do not stop early when every seed already succeeds")
     parser.add_argument("--tools", action="store_true", help="enable the RoboTwin tools in every round")
+    parser.add_argument("--sequential", action="store_true",
+                        help="run 1 seed per round across the given seeds (N rounds total, reflecting after each)")
     parser.add_argument("--evidence-images", type=int, default=2)
     parser.add_argument("--vlm-model", default=os.environ.get("VLM_MODEL", "qwen3-vl-plus"))
     parser.add_argument("--reflection-model", help="default: same as --vlm-model")
@@ -178,12 +191,20 @@ def main() -> None:
                                      model=args.reflection_model or args.vlm_model,
                                      temperature=args.reflection_temperature)
 
-    loop = RSILoop(
-        experiment_dir=experiment, task=args.task, instruction=args.instruction, seeds=args.seeds,
-        evaluate=make_evaluator(args), reflect=reflect, max_rounds=args.max_rounds,
-        min_gain=args.min_gain, stop_on_perfect=not args.keep_going, seed_harness=args.seed_harness,
-        v0_run_dir=args.v0_run_dir, reflect_only=args.reflect_only,
-        evidence_images=args.evidence_images, log=lambda m: print(m, flush=True))
+    if args.sequential:
+        loop = SequentialRSILoop(
+            experiment_dir=experiment, task=args.task, instruction=args.instruction, seeds=args.seeds,
+            evaluate_seed=make_sequential_evaluator(args), reflect=reflect,
+            max_rounds=len(args.seeds), min_gain=args.min_gain, seed_harness=args.seed_harness,
+            reflect_only=args.reflect_only, evidence_images=args.evidence_images,
+            log=lambda m: print(m, flush=True))
+    else:
+        loop = RSILoop(
+            experiment_dir=experiment, task=args.task, instruction=args.instruction, seeds=args.seeds,
+            evaluate=make_evaluator(args), reflect=reflect, max_rounds=args.max_rounds,
+            min_gain=args.min_gain, stop_on_perfect=not args.keep_going, seed_harness=args.seed_harness,
+            v0_run_dir=args.v0_run_dir, reflect_only=args.reflect_only,
+            evidence_images=args.evidence_images, log=lambda m: print(m, flush=True))
     print(f"[rsi] experiment directory: {experiment}", flush=True)
     state = loop.run()
     print(loop.report())

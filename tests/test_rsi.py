@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from vlm_orchestrator.rsi import RSILoop, Score, apply_edits, is_better, score_run
+from vlm_orchestrator.rsi import RSILoop, Score, SequentialRSILoop, apply_edits, is_better, score_run
 
 SEEDS = [1, 2, 3]
 
@@ -156,3 +156,37 @@ def test_reflect_only_writes_the_next_version_and_resume_continues(tmp_path):
     resumed, _ = make_loop(tmp_path, results=[[(True, 50)] * 3],
                            replies=[reply(("memory/lift_pot.md", "lesson2"))], max_rounds=1)
     assert resumed.run()["best"] == "v1"
+
+
+def test_sequential_rsi_runs_one_seed_per_round_and_rolls_back(tmp_path):
+    seeds = [10, 20, 30, 40, 50]
+    outcomes = [(False, 400), (True, 200), (False, 400), (True, 150), (True, 180)]
+    replies = [
+        reply(("prompts/check.md", "good edit")),     # v1 (for seed 20) -> succeeds, becomes best
+        reply(("prompts/check.md", "bad edit")),      # v2 (for seed 30) -> fails, rolled back to v1
+        reply(("skills/general.md", "faster tip")),   # v3 (from v1, for seed 40) -> succeeds faster, becomes best
+        reply(("memory/lift_pot.md", "final note")),  # v4 (from v3, for seed 50) -> succeeds slower, best stays v3
+    ]
+    seen_seeds = []
+
+    def evaluate_seed(version, seed, version_dir, eval_dir):
+        seen_seeds.append((version, seed))
+        ok, steps = outcomes[len(seen_seeds) - 1]
+        run = tmp_path / "seq_runs" / version
+        (run / "eval").mkdir(parents=True)
+        ep = {"seed": seed, "success": ok, "steps": steps, "step_budget": 400,
+              "elapsed_s": 50.0, "termination": "task_success" if ok else "task_horizon_exhausted",
+              "inferences": []}
+        (run / "eval" / "summary.json").write_text(json.dumps({"episodes": [ep]}))
+        return run
+
+    loop = SequentialRSILoop(
+        experiment_dir=tmp_path / "seq_exp", task="lift_pot", instruction="Lift", seeds=seeds,
+        evaluate_seed=evaluate_seed, reflect=lambda *_: replies.pop(0), log=lambda m: None)
+    state = loop.run()
+    assert seen_seeds == [("v0", 10), ("v1", 20), ("v2", 30), ("v3", 40), ("v4", 50)]
+    assert [r["status"] for r in state["rounds"]] == ["baseline", "accepted", "rejected", "accepted", "rejected"]
+    assert state["best"] == "v3"
+    # v3 branched from v1 (good edit), NOT from rejected v2 (bad edit)
+    assert (tmp_path / "seq_exp/versions/v3/prompts/check.md").read_text().strip() == "good edit"
+    assert "Total: **3/5**" in loop.report()
