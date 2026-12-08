@@ -7,8 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 
 How to launch evaluation benchmarks with the VLM-orchestrator pipeline.
 
-Each benchmark requires **4 terminals** (T1–T4). The policy server (T1) and
+The manual launches use terminals T1–T4. The policy server (T1) and
 orchestrator env flag (T3) must match the benchmark being run.
+[RoboTwin 2.0 on gpu13](#robotwin-20-on-gpu13) also has a launcher that manages the processes.
 
 ## Port Layout
 
@@ -21,6 +22,164 @@ orchestrator env flag (T3) must match the benchmark being run.
 
 > Optional: HITL browser UI on port 8004 — see [HITL Web UI](#hitl-web-ui)
 > for setup. Off by default in all examples below.
+
+---
+
+## RoboTwin 2.0 on gpu13
+
+### 已验证的环境
+
+先在本地执行 `ssh gpu13`，以下命令在远端 Bash 中运行。VoLoAgent 工作区是 `/home/zuozhigang/volo`，RoboTwin 安装在 `/home/zuozhigang/RoboTwin`。配置、权重、缓存和完整结果均在服务器上。
+
+| 组件 | 实际配置 |
+| --- | --- |
+| VoLoAgent 代理与结果汇总 | `/home/zuozhigang/volo/.venv/bin/python` |
+| RoboTwin 仿真 | `data/robotwin-blackwell/bin/python`，安装路径由 `ROBOTWIN_ROOT` 指定 |
+| OpenPI-PACE 策略 | `data/robotwin-pi05-baseline/Openpi-PACE/.venv/bin/python` |
+| GPU 运行环境 | `source results/robotwin/installation/robotwin-gpu13.env`，配置 CUDA 12.8、缓存路径和回环地址 |
+| Qwen VLM | 项目根目录的 `.env` 包含 `DASHSCOPE_URL` 和 `DASHSCOPE_API_KEY`，本批使用 `qwen3-vl-plus` |
+| 动作模型 | 每个任务一个 `pi05_robotwin_<task>`，检查点在 `data/robotwin-pi05-baseline/<task>` |
+
+代理直接读取 `.env`。如需使用另一套 OpenAI 兼容服务，可设置 `VLM_BASE_URL`、`VLM_API_KEY`、`VLM_MODEL`。同名 Shell 环境变量覆盖 `.env` 中的值。私钥保存在服务器 `.env` 中。
+
+基线为 `demo_clean`、`subgoal`、每次执行 25 个动作后重新观测、任务原生步数上限。代理的进度检查间隔为至少 80 个动作，按这个动作窗口实际每 100 步检查。PACE 服务在每个 episode 将策略随机数重置为 0。任务名、固定英文指令和种子见已完成批次的 `task-spec.tsv`。基线未开启独立停滞检测或抓放工具。
+
+原始基线的 VoLoAgent SHA 为 `a27ae5248457fb3256a8e23132f94f08f4d96d66`，其中过去的 5 轮锤击结果从 `67c93c6b9995a6a41934d5dd49600ad5c67c2176` 纳入。RoboTwin SHA 为 `11702113eb0ef07d57222e2de88770d020b925c5`。PACE SHA 为 `ba9876639cb7a4bf0c7db00ec39eeb9c8efd8b12`，同时应用了批次内的 `openpi-pace-low-memory.patch`。检查点来源为 `niejunnan25/pi05-robotwin@f6a25a17972febc39fae3cbe372830f9e978a915`，本地路径和校验值见 `data/robotwin-pi05-baseline/model-manifest.json`。
+
+### 启动一个任务
+
+下面的例子使用已校验的 `handover_block` 检查点和原基线的 5 个种子。先检查资源，示例中的 GPU `0` 和 `2` 是服务器物理编号。策略启动前建议留至少 12 GiB 主存、16 GiB 策略卡显存和 6 GiB 仿真卡显存。单任务脚本仅在策略预热之后自动检查仿真阶段的余量，启动前准入与自动补跑由批次调度器负责。
+
+```bash
+cd /home/zuozhigang/volo
+setup="$PWD/results/robotwin/pre-rsi-suite-setup"
+source results/robotwin/installation/robotwin-gpu13.env
+free -h
+nvidia-smi --query-gpu=index,memory.free,utilization.gpu --format=csv
+
+job=$(mktemp -d "$PWD/results/robotwin/manual-handover-XXXXXX")
+task=handover_block
+nohup env \
+  VLM_MODEL=qwen3-vl-plus \
+  VOLO_SUITE_GIT_SHA="$(git rev-parse HEAD)" \
+  VOLO_CHECKPOINT_DIR="$PWD/data/robotwin-pi05-baseline/$task" \
+  VOLO_POLICY_GPU=0 VOLO_SIM_GPU=2 \
+  VOLO_ORBAX_RESTORE_GB=6 VOLO_POLICY_STARTUP_TIMEOUT_S=1800 \
+  bash "$setup/run_pace_task_complete.sh" "$job" "$task" "pi05_robotwin_$task" \
+  'Pick up the red block with the left arm, transfer it to the right arm, and place it on the blue pad.' \
+  100000 100002 100003 100004 100006 \
+  > "$job/driver.log" 2>&1 </dev/null &
+echo "$!" > "$job/pid.txt"
+printf '%s\n' "$job"
+```
+
+换任务时一起改 `task`、完整英文指令和种子。此入口接受 1–5 个种子，会分配两个回环端口、加载对应权重、探测 `(50, 14)` 动作、启动代理与仿真，退出时关闭本次策略服务。先看 `status.txt`，策略启动问题看 `policy-phase.txt` 和 `policy.log`，实际评估目录在 `run-directory.txt`。`completed` 表示所列种子均已计分，任务本身成功率看 `report.json`。
+
+### 新开或续跑 10×5 批次
+
+已完成批次的目录是 `results/robotwin/pre-rsi-suite/20261207T160235Z-10x5-complete-4vHwVX`。下方命令以其任务配置为模板，清空历史尝试，创建一份全新的批次。它复用服务器权重和校验标记，从第 1 轮开始运行 50 个种子结果。
+
+```bash
+cd /home/zuozhigang/volo
+setup="$PWD/results/robotwin/pre-rsi-suite-setup"
+baseline="$PWD/results/robotwin/pre-rsi-suite/20261207T160235Z-10x5-complete-4vHwVX"
+suite=$(mktemp -d "$PWD/results/robotwin/pre-rsi-suite/manual-10x5-XXXXXX")
+.venv/bin/python - "$baseline/manifest.json" "$suite/manifest.json" "$(git rev-parse HEAD)" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:3])
+sha = sys.argv[3]
+base = json.loads(source.read_text())
+conditions = base["conditions"].copy()
+conditions["volo_git_sha"] = sha
+conditions.pop("accepted_previous_volo_git_shas", None)
+tasks = [{**task, "attempts": []} for task in base["tasks"]]
+manifest = {"experiment": target.parent.name, "conditions": conditions, "tasks": tasks}
+target.write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+
+nohup env VLM_MODEL=qwen3-vl-plus .venv/bin/python -u "$setup/run_suite_complete.py" "$suite" \
+  > "$suite/suite.log" 2>&1 </dev/null &
+echo "$!" > "$suite/launcher-pid.txt"
+printf '%s\n' "$suite"
+```
+
+需要变更任务配置时在启动前编辑新 `manifest.json`。当前批次入口固定需要 10 个不同任务和每任务 5 个不同种子，任务的 `policy_config` 必须对应已安装检查点，`conditions.checkpoint_preparation_dir/checkpoints/<task>.txt` 必须已校验。任务少于 10 个时可用单任务入口。
+
+批次每次启动一组策略与仿真，默认优先 GPU 0/2，按两次资源采样准入。模型加载限制 Orbax 并发恢复到 6 GB，并关闭 JAX 显存预分配。`progress.json` 显示完成度，`resource-latest.json` 和 `resource-samples.jsonl` 记录资源。需续跑时确认旧调度进程已退出，使用同一 `suite` 和同一 Git checkout 再次执行启动命令，将日志改为 `>> "$suite/suite.log"`。调度器保留每个种子的首个有效计分，包括有效失败，只补跑没有计分的种子。要重新做全量实验，创建新目录。
+
+### 接口和改动入口
+
+数据链路为 `RoboTwin eval client → VoLoAgent WebSocket 代理 → OpenPI-PACE 策略 → RoboTwin qpos 执行`。Qwen 分解任务、检查进度并决定传给策略的提示。代理和策略使用不同的回环端口。
+
+| 要查看或修改的部分 | 当前入口 |
+| --- | --- |
+| 策略加载、预热、每轮随机数 | 服务器 `results/robotwin/pre-rsi-suite-setup/serve_suite_checkpoint.py`、`probe_suite_websocket.py` 和 `openpi-pace-low-memory.patch` |
+| 任务启动、资源和重试 | 服务器 `results/robotwin/pre-rsi-suite-setup/run_pace_task_complete.sh`、`run_suite_complete.py` |
+| 代理启动与模式选择 | [`scripts/run_robotwin_eval.sh`](../../scripts/run_robotwin_eval.sh) 与 [`vlm_orchestrator/cli.py`](../../vlm_orchestrator/cli.py) |
+| 仿真相机、场景、动作与判分 | [`examples/robotwin/robotwin_eval_client.py`](../../examples/robotwin/robotwin_eval_client.py) 的 `build_wire_observation`、`validate_actions`、`run_episode` |
+| VoLo → OpenPI 格式转换 | [`vlm_orchestrator/protocols/openpi_ws.py`](../../vlm_orchestrator/protocols/openpi_ws.py) 的 `robotwin_to_aloha` |
+| Qwen 配置、请求与子目标 | [`vlm_orchestrator/vlm/config.py`](../../vlm_orchestrator/vlm/config.py)、[`vlm_orchestrator/vlm/api.py`](../../vlm_orchestrator/vlm/api.py)、[`vlm_orchestrator/strategies/subgoal.py`](../../vlm_orchestrator/strategies/subgoal.py) |
+| 阶段数据与汇总 | [`examples/robotwin/diagnostics.py`](../../examples/robotwin/diagnostics.py)、[`scripts/summarize_robotwin_eval.py`](../../scripts/summarize_robotwin_eval.py)、[`scripts/summarize_robotwin_batch.py`](../../scripts/summarize_robotwin_batch.py) |
+
+客户端用 MessagePack/WebSocket 发送头部与双腕三路 HWC `uint8` RGB、`observation/state`（左臂关节与夹爪、右臂关节与夹爪，共 14 个值）、`prompt` 及 `__episode_id`、`__step`、`__task_slug`。适配器转换为 OpenPI 的 CHW `images.cam_high`、`cam_left_wrist`、`cam_right_wrist`，并传递 `state` 与 `prompt`。PACE 返回 `actions`，这个检查点的形状为 `50×14`。客户端校验有限数值和维度，按 `qpos` 依次执行窗口前 25 个绝对关节目标，调用 RoboTwin 原生成功条件计分。
+
+### 拆开启动以做对照
+
+基线单任务脚本固定 `subgoal`、`demo_clean` 和 25 步。改变代理模式或动作窗口时，可以单独启动 PACE，再调用评估入口。以下是已有环境和权重上的 `handover_block` 例子。仍需先检查主存、显存与端口，选用当前可用的 GPU 和回环端口。
+
+在第一终端启动 PACE。调试时策略保留在前台，结束后可用 `Ctrl-C` 退出。
+
+```bash
+cd /home/zuozhigang/volo
+root=$PWD
+source results/robotwin/installation/robotwin-gpu13.env
+setup="$root/results/robotwin/pre-rsi-suite-setup"
+policy_root="$root/data/robotwin-pi05-baseline"
+pace="$policy_root/Openpi-PACE"
+job=$(mktemp -d "$root/results/robotwin/manual-policy-XXXXXX")
+prompt='Pick up the red block with the left arm, transfer it to the right arm, and place it on the blue pad.'
+
+libraries=
+for lib in "$root"/data/robotwin-blackwell/lib/python3.10/site-packages/nvidia/*/lib; do
+  if [[ -d "$lib" ]]; then libraries="${libraries:+$libraries:}$lib"; fi
+done
+test -n "$libraries" || exit 1
+export LD_LIBRARY_PATH="$libraries" CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH="$pace" JAX_PLATFORMS=cuda XLA_PYTHON_CLIENT_PREALLOCATE=false
+export VOLO_ORBAX_RESTORE_GB=6 OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
+export OPENPI_DATA_HOME="$policy_root/openpi-cache"
+export JAX_COMPILATION_CACHE_DIR="$policy_root/jax-compile-cache"
+export XLA_FLAGS="--xla_gpu_cuda_data_dir=$CUDA_HOME --xla_gpu_enable_libnvjitlink=false --xla_gpu_enable_libnvptxcompiler=false"
+cd "$pace"
+.venv/bin/python -u -X faulthandler "$setup/serve_suite_checkpoint.py" \
+  "$policy_root/handover_block" 18020 "$job/policy-ready.port" pi05_robotwin_handover_block "$prompt" \
+  2>&1 | tee "$job/policy.log"
+```
+
+第一终端出现 `Warm-up passed: (50, 14)` 后，在第二终端探测并启动直通对照。切换到 `ROBOTWIN_MODE=subgoal` 即使用 Qwen 子目标。评估输出会打印本次运行目录。
+
+```bash
+cd /home/zuozhigang/volo
+source results/robotwin/installation/robotwin-gpu13.env
+prompt='Pick up the red block with the left arm, transfer it to the right arm, and place it on the blue pad.'
+.venv/bin/python results/robotwin/pre-rsi-suite-setup/probe_suite_websocket.py 18020 "$prompt"
+CUDA_VISIBLE_DEVICES=2 ROBOTWIN_VLA_HOST=127.0.0.1 ROBOTWIN_VLA_PORT=18020 \
+  ROBOTWIN_PROXY_PORT=18021 ROBOTWIN_MODE=passthrough \
+  bash scripts/run_robotwin_eval.sh --task handover_block --task-config demo_clean \
+    --instruction "$prompt" --seeds 100003 100004 --replan-steps 25 \
+    --continue-on-error --record-task-state
+```
+
+`--smoke` 仅渲染并执行一次保持动作，用于检查环境。实际联通以策略探测返回有限的 `(50, 14)` 动作、随后 `eval/summary.json` 有计分回合为准。
+
+### 结果文件
+
+- 单任务原始判分在实际运行目录的 `eval/summary.json`，代理逐轮记录在 `proxy/<task>/episode_*/`。`rewrites.jsonl` 保存规划与进度决策，`vlm_api_calls.jsonl` 保存 API 状态、token 和时延。
+- `--record-task-state` 保存首末策略观测。现有逐步物理诊断只覆盖锤击。跟踪其它任务的执行误差时需额外记录目标/实际关节值、TOPP 状态和任务物理量。
+- 批次的 `report.json` 和 `report.md` 汇总成功率、token、时延和失败步骤。独立重算 Markdown 可用 `.venv/bin/python scripts/summarize_robotwin_batch.py "$suite/manifest.json" --format markdown`。
 
 ---
 
