@@ -187,6 +187,34 @@ CUDA_VISIBLE_DEVICES=2 ROBOTWIN_VLA_HOST=127.0.0.1 ROBOTWIN_VLA_PORT=18020 \
 - `--record-task-state` 保存首末策略观测。现有逐步物理诊断只覆盖锤击。跟踪其它任务的执行误差时需额外记录目标/实际关节值、TOPP 状态和任务物理量。
 - 批次的 `report.json` 和 `report.md` 汇总成功率、token、时延和失败步骤。独立重算 Markdown 可用 `.venv/bin/python scripts/summarize_robotwin_batch.py "$suite/manifest.json" --format markdown`。
 
+### Harness 文件与反思式改进（可选，默认关闭）
+
+`--harness-dir`（`run_robotwin_eval.sh` 里用环境变量 `ROBOTWIN_HARNESS_DIR`）把云端 VLM 的提示词、技能、记忆和调度参数放进一个目录。**不设置时行为与基线完全一致**，原版实验不受影响。
+
+| 文件 | 作用 |
+| --- | --- |
+| `policy.json` | `check_interval`、`vlm_max_tokens`、`reason`、`context.{progress,robot_state,previous_image,history}`、`recheck_after_tool_steps`、`max_consecutive_tools`、`stall_trigger`。数值会被限幅，未知键被忽略 |
+| `prompts/{decompose,check,tool}.md` | 任务拆解、进度检查、工具使用的指导语。JSON 输出格式和工具模式由代码追加，改提示词不会破坏解析 |
+| `skills/general.md`、`skills/<task>.md` | 通用技能与任务阶段判据 |
+| `memory/<task>.md` | 前几轮的教训（超长时保留最新部分） |
+
+提示词和技能上限 6000 字符，记忆上限 4000 字符。每次回合开始 `rewrites.jsonl` 会记录 `harness_loaded`（文件摘要、哈希、被截断的文件、警告），每次检查记录 `harness_check`（实际发给 VLM 的图像张数、系统提示长度、证据长度、是否带上一张图），可用来确认改动真的被使用。
+
+```bash
+.venv/bin/python -m vlm_orchestrator.harness seed /tmp/h0      # 生成与基线等价的 v0
+.venv/bin/python -m vlm_orchestrator.harness check /tmp/h0 --task handover_block
+```
+
+单任务反思式改进（每轮用同一任务、同一批种子重跑；`v0` 为起点，最多 5 轮改进）：
+
+```bash
+.venv/bin/python scripts/run_robotwin_rsi.py --task handover_block \
+  --instruction 'Pick up the red block with the left arm, transfer it to the right arm, and place it on the blue pad.' \
+  --seeds 100000 100002 100003 100004 100006
+```
+
+每轮调用上面的单任务脚本（含策略预热），随后由反思模型读取证据并改写 harness，生成不可变的新版本。只有结果更好才成为 best，否则保留上一个 best 并在其基础上继续（等价于回退）。成功数相同时比较平均步数，再比较墙钟时间（相对差异至少 `--min-gain`，默认 5%）。目录在 `results/robotwin/rsi/<时间>-<task>/`：`versions/vN`（每版快照和 `patch.json`）、`evals/vN`（每版评估）、`state.json`、`evolution_log.jsonl`、`best_version.txt`、`rsi_report.md`。已有目录可续跑；`--v0-run-dir <旧运行目录>` 可直接把已有结果当 v0，`--reflect-only` 只生成下一版而不跑仿真，用于检查反思质量。
+
 ---
 
 ## RoboLab (Isaac Sim)
