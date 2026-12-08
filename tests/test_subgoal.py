@@ -124,6 +124,21 @@ def _make_strategy(
 # ---- Tests ----
 
 
+def test_robotwin_vlm_can_request_a_bounded_tool():
+    mock = MockSubgoalVLM()
+    tool = {"name": "move_tcp", "arm": "left", "axis": "z", "centimeters": 2}
+    mock.check_responses = [{"action": "tool", "tool": tool}]
+    strategy = _make_strategy(mock)
+    strategy.config.robotwin_tools = True
+    obs = {**_make_obs("Lift the block"), "__robotwin_tools": True}
+    state = SessionState()
+    obs, state = strategy.process(obs, state)
+    state.infer_count += 1
+    state.episode_step = 5
+    _, state = strategy.process(obs, state)
+    assert state.robotwin_tool == tool
+
+
 class TestParseJson:
     def test_plain_json(self):
         assert _parse_json('{"a": 1}') == {"a": 1}

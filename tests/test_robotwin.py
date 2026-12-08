@@ -242,7 +242,7 @@ def test_opt_in_tool_uses_one_native_step_before_reobserving(robotwin_obs, episo
     assert [wire["__step"] for wire in calls] == [0, 1]
     assert all(wire["__robotwin_tools"] is True for wire in calls)
     actual = env.targets[0]
-    np.testing.assert_array_equal(actual[:13], robotwin_obs["joint_action"]["vector"][:13])
+    np.testing.assert_array_equal(actual[:13], calls[0]["observation/state"][:13])
     assert actual[13] == 0
     assert calls[1]["__robotwin_tool_result"]["tool"] == command
     assert result["inferences"][0]["robotwin_tool"]["status"] == "executed"
