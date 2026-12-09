@@ -12,15 +12,6 @@ Keep the current subgoal and review the outcome at the next progress check.
 """
 
 
-# Editable guidance used by file-based harnesses; the JSON schema itself is
-# always supplied by ``vlm_orchestrator.harness.TOOL_CONTRACT``.
-TOOL_GUIDANCE = """
-You may call one tool instead of continuing with the policy. Use a tool only
-when the images show that a specific corrective motion is useful. Keep the
-current subgoal and review the outcome at the next progress check.
-"""
-
-
 def validate_tool(value: object) -> dict | None:
     if not isinstance(value, dict) or value.get("arm") not in ("left", "right"):
         return None

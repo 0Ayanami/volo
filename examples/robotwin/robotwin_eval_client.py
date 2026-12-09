@@ -277,7 +277,6 @@ def run_episode(
                 if last_tool is not None:
                     wire["__robotwin_tool_result"] = last_tool
             result["action_dim"] = state.size
-            wire["__step_budget"] = horizon
             if record_state:
                 last_image = (step, wire["observation/image"].copy())
                 if first_image is None:

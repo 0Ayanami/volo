@@ -18,9 +18,6 @@ vla_host=${ROBOTWIN_VLA_HOST:-127.0.0.1}
 vla_port=${ROBOTWIN_VLA_PORT:-8002}
 mode=${ROBOTWIN_MODE:-subgoal}
 proxy_tools=()
-if [[ -n "${ROBOTWIN_HARNESS_DIR:-}" ]]; then
-    proxy_tools+=(--harness-dir "$ROBOTWIN_HARNESS_DIR")
-fi
 client=("$sim_python" -u -m examples.robotwin.robotwin_eval_client)
 if [[ "${ROBOTWIN_TOOLS:-0}" == 1 ]]; then
     proxy_tools+=(--robotwin-tools)

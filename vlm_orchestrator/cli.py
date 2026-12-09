@@ -169,12 +169,6 @@ def main():
         help="Allow RoboTwin subgoal checks to request bounded simulator tools.",
     )
     parser.add_argument(
-        "--harness-dir", default=None,
-        help="Directory of editable prompts, skills, memory and policy.json "
-             "(see vlm_orchestrator/harness.py). Off by default: without it "
-             "the built-in behaviour is unchanged.",
-    )
-    parser.add_argument(
         "--check-interval",
         type=int,
         default=80,
@@ -786,8 +780,6 @@ def main():
     if args.env == "robotwin":
         if args.mode == "tool_chain" or args.recovery_mode not in (None, "replan"):
             parser.error("--env robotwin supports policy actions and VLM replan recovery")
-    if args.harness_dir and (args.mode, args.subgoal_check_mode) != ("subgoal", "vlm"):
-        parser.error("--harness-dir requires --mode subgoal --subgoal-check-mode vlm")
     if args.robotwin_tools and (args.env, args.mode, args.subgoal_check_mode) != ("robotwin", "subgoal", "vlm"):
         parser.error("--robotwin-tools requires --env robotwin --mode subgoal --subgoal-check-mode vlm")
 
@@ -1120,7 +1112,6 @@ def _build_strategy(args):
         subgoal_config = SubgoalConfig(
             check_mode=args.subgoal_check_mode,
             robotwin_tools=args.robotwin_tools,
-            harness_dir=args.harness_dir,
             check_interval=args.check_interval,
             subgoal_timeout=args.subgoal_timeout,
             vlm_model=args.vlm_model,

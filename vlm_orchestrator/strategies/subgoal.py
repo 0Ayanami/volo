@@ -15,25 +15,11 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 
-from vlm_orchestrator.harness import (
-    FORMAT_CHECK,
-    FORMAT_CHECK_TOOLS,
-    FORMAT_DECOMPOSE,
-    FORMAT_REASON,
-    TOOL_CONTRACT,
-    Harness,
-    HarnessRuntime,
-)
-from vlm_orchestrator.protocols.robotwin_tools import (
-    TOOL_GUIDANCE,
-    TOOL_PROMPT,
-    validate_tool,
-)
-from vlm_orchestrator.vlm import encode_image_b64
+from vlm_orchestrator.protocols.robotwin_tools import TOOL_PROMPT, validate_tool
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
 from .subgoal_base import (
@@ -88,7 +74,7 @@ DECOMPOSE_SYSTEM_PROMPT_VLABENCH = (
     DECOMPOSE_SHARED_PROMPT_VLABENCH + _DECOMPOSE_FORMAT_SUFFIX
 )
 
-CHECK_GUIDANCE = """\
+CHECK_SYSTEM_PROMPT = """\
 You are monitoring a robot arm's progress on a manipulation task.
 
 You receive two sets of images:
@@ -105,11 +91,13 @@ Compare them and decide what the robot should do next:
    moved from its BEFORE position to its destination.
 
 IMPORTANT: Only answer "next" if you see clear visual evidence that the \
-step is done. When in doubt, say "continue".\
-"""
+step is done. When in doubt, say "continue".
 
-# Identical to the historical prompt; the JSON contract is appended in code.
-CHECK_SYSTEM_PROMPT = CHECK_GUIDANCE + FORMAT_CHECK
+Output ONLY valid JSON:
+{"action": "continue"}
+or {"action": "refine", "instruction": "updated instruction"}
+or {"action": "next"}\
+"""
 
 CHECK_DONE_SYSTEM_PROMPT = CHECK_DONE_SHARED_PROMPT
 CHECK_DONE_SYSTEM_PROMPT_VLABENCH = CHECK_DONE_SHARED_PROMPT_VLABENCH
@@ -145,8 +133,6 @@ class SubgoalConfig:
     vlm_base_url: str | None = None
     vlm_api_key: str | None = None
     robotwin_tools: bool = False
-    harness_dir: str | None = None
-    """Optional file-based harness (see ``vlm_orchestrator.harness``)."""
 
 
 # ======================================================================
@@ -197,56 +183,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             motion_planner=motion_planner,
             stack_mode_enabled=stack_mode_enabled,
         )
-        self._hx: HarnessRuntime | None = None
-        self._hx_extra = ""
-        self._hx_reason = ""
-        self._hx_meta: dict = {}
-        if config.harness_dir:
-            harness = Harness.load(config.harness_dir)
-            self._hx = HarnessRuntime(harness)
-            overrides = {}
-            if harness.policy["check_interval"]:
-                overrides["check_interval"] = harness.policy["check_interval"]
-            if harness.policy["vlm_max_tokens"]:
-                overrides["vlm_max_tokens"] = harness.policy["vlm_max_tokens"]
-            config = replace(config, **overrides)
-            for warning in harness.warnings:
-                logger.warning(f"Harness: {warning}")
-            logger.info(
-                f"Harness loaded from {harness.root} "
-                f"(digest {harness.digest}, check_interval={config.check_interval})"
-            )
         self.config = config
-
-    # ------------------------------------------------------------------
-    # Harness hooks
-    # ------------------------------------------------------------------
-
-    def _on_new_episode(self, obs, state, prompt):
-        if self._hx is not None:
-            self._hx.reset(state.task_slug)
-            self._hx.observe(obs, state.episode_step)
-            state.log({
-                "type": "harness_loaded",
-                **self._hx.harness.describe(state.task_slug),
-            })
-        return super()._on_new_episode(obs, state, prompt)
-
-    def _on_frame(self, obs, state) -> None:
-        super()._on_frame(obs, state)
-        hx = self._hx
-        if hx is None:
-            return
-        hx.observe(obs, state.episode_step)
-        if state.subgoals and hx.stalled(state.episode_step):
-            state.step_at_last_check = min(
-                state.step_at_last_check,
-                state.episode_step - self.config.check_interval,
-            )
-            state.log({
-                "type": "harness_stall_trigger",
-                "step": state.episode_step,
-            })
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers
@@ -277,10 +214,6 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             if self.ctx.prompt_style == "vlabench"
             else DECOMPOSE_SYSTEM_PROMPT
         )
-        if self._hx is not None:
-            decompose_prompt = self._hx.harness.prompt(
-                "decompose", DECOMPOSE_SHARED_PROMPT, state.task_slug,
-            ) + FORMAT_DECOMPOSE
         decompose_prompt = _with_vla_front_cam_note(
             decompose_prompt,
             use_front_camera=bool(
@@ -358,55 +291,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
     def _check_subgoal(self, obs, state, image):
         if self.config.check_mode == "hybrid":
             return self._check_binary(obs, state, image)
-        if self._hx is None:
-            return self._check_full_core(obs, state, image)
-        return self._check_full_harness(obs, state, image)
-
-    def _check_full_harness(self, obs, state, image):
-        """Run the full check with harness evidence and record its outcome."""
-        hx = self._hx
-        step = state.episode_step
-        budget = obs.get("__step_budget")
-        budget = int(budget) if isinstance(budget, (int, float)) and budget > 0 else None
-        self._hx_extra = hx.context_text(step, budget)
-        self._hx_reason = ""
-        first_new = len(state.log_entries)
-        subgoal_idx = state.current_subgoal_idx
-        obs, state = self._check_full_core(obs, state, image)
-
-        new = state.log_entries[first_new:]
-        action = next(
-            (e.get("action", "continue") for e in reversed(new)
-             if e["type"] == "check"), "continue",
-        )
-        if state.robotwin_tool is not None:
-            hx.consecutive_tools += 1
-            if hx.consecutive_tools > hx.policy["max_consecutive_tools"]:
-                state.log({
-                    "type": "harness_tool_capped",
-                    "step": step,
-                    "tool": state.robotwin_tool,
-                })
-                state.robotwin_tool = None
-                hx.consecutive_tools = 0
-            else:
-                action = "tool"
-                gap = hx.policy["recheck_after_tool_steps"]
-                if gap:
-                    state.step_at_last_check = (
-                        step + gap - self.config.check_interval
-                    )
-        else:
-            hx.consecutive_tools = 0
-        for entry in reversed(new):
-            if entry["type"] in ("check", "robotwin_tool_decision"):
-                if self._hx_reason:
-                    entry["reason"] = self._hx_reason
-                break
-        state.log({"type": "harness_check", "step": step, **self._hx_meta})
-        hx.record(step, subgoal_idx, action, self._hx_reason,
-                  state.robotwin_tool, image)
-        return obs, state
+        return self._check_full(obs, state, image)
 
     def _check_binary(self, obs, state, image):
         """Simplified binary check: done or not done."""
@@ -495,7 +380,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         )
         return obs, state
 
-    def _check_full_core(self, obs, state, image):
+    def _check_full(self, obs, state, image):
         """Full 3-way check: continue / refine / next."""
         current_sg = state.subgoals[state.current_subgoal_idx]
         total = len(state.subgoals)
@@ -522,9 +407,6 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             feedback = obs.get("__robotwin_tool_result")
             if isinstance(feedback, dict):
                 text += f"\nMost recent tool outcome: {json.dumps(feedback)}"
-        hx = self._hx
-        if hx is not None:
-            text += self._hx_extra
 
         extra = self.ctx.get_vlm_extra_images(obs)
         primary_label, extra_labels = self.ctx.vlm_camera_labels
@@ -535,48 +417,14 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             extra_labels=extra_labels,
         )
 
-        if hx is None:
-            base_prompt = CHECK_SYSTEM_PROMPT
-        else:
-            base_prompt = hx.harness.prompt(
-                "check", CHECK_GUIDANCE, state.task_slug,
-            ) + FORMAT_CHECK
-            if use_tools:
-                base_prompt += FORMAT_CHECK_TOOLS
-            if hx.policy["reason"]:
-                base_prompt += FORMAT_REASON
-            if hx.previous_image is not None:
-                prev_step, prev_image = hx.previous_image
-                user_content[-1:-1] = [
-                    {"type": "text", "text": (
-                        f"PREVIOUS CHECK — {primary_label} (scene at step {prev_step}):"
-                    )},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:image/jpeg;base64,{encode_image_b64(prev_image)}"
-                    }},
-                ]
         check_prompt = _with_vla_front_cam_note(
-            base_prompt,
+            CHECK_SYSTEM_PROMPT,
             use_front_camera=bool(
                 getattr(self.ctx, "front_image_key", None)
             ),
         )
         if use_tools:
-            if hx is None:
-                check_prompt += TOOL_PROMPT
-            else:
-                check_prompt += (
-                    "\n\n" + hx.harness.prompt("tool", TOOL_GUIDANCE, state.task_slug)
-                    + TOOL_CONTRACT
-                )
-        if hx is not None:
-            self._hx_meta = {
-                "images": sum(1 for c in user_content if c["type"] == "image_url"),
-                "system_chars": len(check_prompt),
-                "evidence_chars": len(self._hx_extra),
-                "previous_image": hx.previous_image is not None,
-                "digest": hx.harness.digest,
-            }
+            check_prompt += TOOL_PROMPT
         t0 = time.time()
         try:
             raw = self._vlm_call(check_prompt, user_content)
@@ -590,8 +438,6 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         try:
             data = parse_json(raw)
             action = data.get("action", "continue")
-            if hx is not None:
-                self._hx_reason = str(data.get("reason") or "")[:300]
         except ValueError:
             action = "continue"
 
