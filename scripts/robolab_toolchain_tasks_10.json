@@ -1,0 +1,130 @@
+{
+  "benchmark": "robolab_robovolo_toolchain_10x5",
+  "description": "10 diverse RoboVoLo tasks (5 repetitions each) for RoboLab tool_chain baseline evaluation.",
+  "default_num_runs": 5,
+  "task_dirs": [
+    "robovolo"
+  ],
+  "tasks": [
+    {
+      "id": "L49",
+      "task": "RecoverFallenFruitTask",
+      "category": "CR",
+      "category_name": "Common Sense - Recovery",
+      "episode_length_s": 90,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "an object that belongs in the bowl has fallen out. Put it back"
+    },
+    {
+      "id": "L61",
+      "task": "InferReturnStrayTask",
+      "category": "CI",
+      "category_name": "Common Sense - Inference",
+      "episode_length_s": 90,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "One of the items on the table is out of place. Put it in the container where it belongs."
+    },
+    {
+      "id": "L52",
+      "task": "RecoverToyInBowlTask",
+      "category": "CR",
+      "category_name": "Common Sense - Recovery",
+      "episode_length_s": 90,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Something in the bowl doesn't belong. Remove it."
+    },
+    {
+      "id": "L57",
+      "task": "InferClearTableTask",
+      "category": "CI",
+      "category_name": "Common Sense - Inference",
+      "episode_length_s": 120,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Clear the table — put each item in the container with similar things."
+    },
+    {
+      "id": "L1",
+      "task": "SwapBowlFruitsTask",
+      "category": "MS",
+      "category_name": "Memory - Swap",
+      "episode_length_s": 120,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Swap the fruits between the two bowls"
+    },
+    {
+      "id": "L24",
+      "task": "RecallBottomToBowlTask",
+      "category": "MR",
+      "category_name": "Memory - Recall",
+      "episode_length_s": 60,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "The blocks are stacked. Take them apart. Then put only the block that was on the bottom into the bowl — leave the other on the table."
+    },
+    {
+      "id": "L16",
+      "task": "ReverseStackGYTask",
+      "category": "MO",
+      "category_name": "Memory - Order",
+      "episode_length_s": 60,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Reverse the two-block stack"
+    },
+    {
+      "id": "L91",
+      "task": "RecycleSort2Task",
+      "category": "WR",
+      "category_name": "World Knowledge - Recycling",
+      "episode_length_s": 60,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Sort 2 items into correct bins"
+    },
+    {
+      "id": "L98",
+      "task": "XrLeftRightMugTask",
+      "category": "XS",
+      "category_name": "Complex References - Spatial",
+      "episode_length_s": 60,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Put the fruit to the right of the mug into the bowl, and the fruit to the left of the mug into the bin"
+    },
+    {
+      "id": "L121",
+      "task": "XrExceptOrangeTask",
+      "category": "XN",
+      "category_name": "Complex References - Negation",
+      "episode_length_s": 60,
+      "num_runs": 5,
+      "task_dirs": [
+        "robovolo"
+      ],
+      "instruction": "Put all the fruits into the bowl except the orange"
+    }
+  ]
+}

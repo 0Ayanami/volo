@@ -307,6 +307,47 @@ Key flags:
 - `--task` → specific task list. Omit to run every task in the chosen
   `--task-dirs`. `--tag spatial` runs all tasks with a tag instead.
 
+### RoboLab Tool-Chain on gpu13
+
+`tool_chain` 模式完全绕过 VLA 策略，仅通过 GraspGen + 分割服务与 VLM 闭环驱动 `grasp` / `place` 工具。`gpu13` 上已完成 `uv` 环境与资产部署：
+
+| 组件 | 路径 |
+| --- | --- |
+| RoboLab 仿真（`isaac51` + `torch 2.7.0+cu128`） | `/home/zuozhigang/RoboLab/.venv/bin/python` |
+| RoboVoLo 任务包（126 任务） | `/home/zuozhigang/RoboLab/robolab/tasks/robovolo` |
+| GraspGen + SAM2 + GDino 服务环境 | `/home/zuozhigang/volo/data/graspgen-venv/bin/python` |
+| GraspGen Franka Panda 权重配置 | `/home/zuozhigang/volo/data/GraspGen/models/checkpoints/graspgen_franka_panda.yml` |
+| HuggingFace 模型缓存（`HF_ENDPOINT=https://hf-mirror.com`） | `/home/zuozhigang/volo/data/hf-cache` |
+| 10×5 基线任务清单 | [`scripts/robolab_toolchain_tasks_10.json`](../../scripts/robolab_toolchain_tasks_10.json) |
+| 批量运行器与结果汇总 | [`scripts/run_robolab_toolchain.py`](../../scripts/run_robolab_toolchain.py)、[`scripts/summarize_robolab_toolchain.py`](../../scripts/summarize_robolab_toolchain.py) |
+
+运行前检查（仅 CPU，不占用 GPU 显存）：
+
+```bash
+cd /home/zuozhigang/volo
+.venv/bin/python scripts/run_robolab_toolchain.py --check-env
+.venv/bin/python scripts/run_robolab_toolchain.py --dry-run
+```
+
+当显存空闲（默认要求抓取卡 ≥ 10 GiB、仿真卡 ≥ 16 GiB；单卡 ≥ 26 GiB 也可共享）时，后台启动 10 任务 × 5 轮基线实验：
+
+```bash
+cd /home/zuozhigang/volo
+out=results/robolab_toolchain/$(date -u +%Y%m%dT%H%M%SZ)-10x5
+mkdir -p "$out"
+nohup .venv/bin/python -u scripts/run_robolab_toolchain.py \
+  --output-dir "$out" \
+  --wait-for-gpu 60 \
+  > "$out/launcher.log" 2>&1 </dev/null &
+echo "$!" > "$out/launcher.pid"
+printf '%s\n' "$out"
+```
+
+说明：
+- 默认感知与规划组合为 `--grasp-seg-mode gdino_sam2 --place-seg-mode vlm_point --motion-planner linear --use-front-camera --enable-stack-mode`，复用项目 `.env` 中的 Qwen VLM 配置，无需额外部署 Molmo2 服务。
+- 若中途退出，传入同一 `--output-dir` 并加 `--resume` 即可跳过已完成 ≥ 5 轮的任务继续运行。
+- 每完成一个任务自动刷新 `report.json` 与 `report.md`，记录成功率、平均分、工具调用次数与失败原因分布。
+
 ---
 
 ## LIBERO
